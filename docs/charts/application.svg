@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" viewBox="0 0 900 245" width="900" height="245" font-family="Arial, Helvetica, sans-serif">
+<title id="title">Application migration</title>
+<desc id="desc">Median wall time. Lower is better.  CPython 84.746 ms, Compiled Blood 13.040 ms.</desc>
+<rect width="900" height="245" rx="17" fill="#101826"/>
+<rect x="30" y="26" width="5" height="30" rx="2" fill="#ff647e"/>
+<text x="48" y="51" text-anchor="start" font-size="30" font-weight="700" fill="#f5f7fb">Application migration</text>
+<text x="31" y="83" text-anchor="start" font-size="18" font-weight="400" fill="#bbc8db">1,000 JSON records · Startup and file I/O included</text>
+<text x="868" y="46" text-anchor="end" font-size="18" font-weight="700" fill="#f5f7fb">Median wall time</text>
+<text x="868" y="78" text-anchor="end" font-size="17" font-weight="400" fill="#bbc8db">Lower is better</text>
+<path d="M244 108 V186" stroke="#8393ac"/>
+<text x="244" y="211" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">0</text>
+<path d="M365.25 108 V186" stroke="#364459"/>
+<path d="M486.5 108 V186" stroke="#364459"/>
+<text x="486.5" y="211" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">50</text>
+<path d="M607.75 108 V186" stroke="#364459"/>
+<path d="M729 108 V186" stroke="#364459"/>
+<text x="729" y="211" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">100 ms</text>
+<text x="31" y="132" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">CPython</text>
+<rect x="244" y="116" width="411.018" height="20" fill="#89b6ff"/>
+<text x="868" y="133" text-anchor="end" font-size="20" font-weight="700" fill="#89b6ff">84.746 ms</text>
+<text x="31" y="174" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">Compiled Blood</text>
+<rect x="244" y="158" width="63.244" height="20" fill="#ff647e"/>
+<text x="868" y="175" text-anchor="end" font-size="20" font-weight="700" fill="#ff647e">13.040 ms</text>
+</svg>

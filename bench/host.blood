@@ -1,0 +1,39 @@
+namespace bench
+
+@derive(Copy)
+pub struct Host { result: i64 = 0 }
+pub fn Host.py_game_d_hit(mut h: Host, target: str, damage: i64) {
+    h.result = if target == "boss" { damage * 2 } else { damage }
+}
+pub fn Host.py_print(mut h: Host, score: i64) { h.result = score }
+
+/// Same calls and types as the generated code, written by hand.
+pub fn by_hand(mut h: Host, event: bool, level: i64) {
+    if event {
+        let damage = level * 3 + 2
+        if damage >= 20 { h.py_game_d_hit("boss", damage) }
+        else { h.py_game_d_hit("minion", damage) }
+    } else {
+        let score: i64 = 0
+        let tick: i64 = 0
+        while tick < 1000 {
+            score += (tick * 7) % 13
+            tick += 1
+        }
+        h.py_print(score)
+    }
+}
+
+test "generated host matches hand written Blood for each input" {
+    for i in 0..100 {
+        let level = i.to_i64() - 30
+        let a = Host {}
+        let b = Host {}
+        py_event(mut a, level)
+        by_hand(mut b, true, level)
+        assert a.result == b.result
+    }
+    let h = Host {}
+    py_score(mut h)
+    assert h.result == 6000
+}

@@ -1,0 +1,23 @@
+blood 0.0.29 (#c8e66b85, store vintage #0a10e4f8)
+3.13.18 (main, Oct 25 2026, 18:31:23) [Clang 21.0.0 (clang-2100.3.34.2)]
+Blood event cached 309.75 ns/run
+Blood event parse 3526.5 ns/run
+Blood event direct 1.69 ns/run
+Blood event generated 2.03 ns/run
+Blood event manual 2.06 ns/run
+Blood score cached 213740.0 ns/run
+Blood score direct 1623.5 ns/run
+Blood score generated 1597.08 ns/run
+Blood score manual 1645.17 ns/run
+event cached 1054.0 ns/run
+event parse 41286.0 ns/run
+event function 534.6 ns/run
+score cached 346220.0 ns/run
+score function 188930.0 ns/run
+CPython startup ms 72.616
+./bin/pyblood startup ms 14.456
+./bin/startup startup ms 16.427
+Report build seconds 4.148
+Report, 1000 records, Darwin arm64
+CPython median ms 84.746 samples [69.997, 171.756, 67.44, 106.604, 87.657, 70.761, 84.746]
+Blood median ms 13.04 samples [11.988, 12.455, 15.675, 13.6, 34.939, 9.575, 13.04]

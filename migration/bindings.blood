@@ -1,0 +1,92 @@
+priv extern service Native {
+    fn request(input: [u8]) -> i64 = "pyb_request"
+    fn receive(mut output: [u8]) = "pyb_receive"
+}
+priv fn Machine.request(mut m: Machine, name: str, args: Vec<V>) -> V needs { Native } fails { Fault } {
+    let fields: Vec<str> = []
+    for a in args {
+        if a.k == "Path" { fields.push(m.json(string(a.s),0)?) }
+        else { fields.push(m.json(a,0)?) }
+    }
+    let body = std.text.join(fields,",")
+    let input = "[\"$name\",[$body]]"
+    let n = Native.request(std.bytes.of_str(input))
+    if n == 0 { fail error("ValueError","native request failed") }
+    let buf = std.bytes.of_str(std.text.repeat(" ",(if n < 0 { -n } else { n }).to_u64()))
+    Native.receive(mut buf)
+    let answer = std.text.from_utf8_lossy(buf)
+    if n < 0 { fail error("RuntimeError",answer) }
+    let data = std.json.Value.parse(answer) catch { _ => { fail error("ValueError","invalid native response") } }
+    let v = m.from_json(data)?
+    if name == "sqlite3.connect" { return V { k: "connection", i: v.i } }
+    if name=="re.subn" { v.k="tuple"; return v }
+    if name == "re.compile" { v.k = "pattern" }
+    else if name == "re.findall" {
+        for i in 0..m.heap[v.id].items.len() {
+            if m.heap[v.id].items[i].k == "list" { m.heap[v.id].items[i].k = "tuple" }
+        }
+    } else if name.starts_with("re.") && v.k == "list" { v.k = "match" }
+    v
+}
+priv fn Machine.bound_method(mut m: Machine,v: V,name: str,args: Vec<V>) -> V needs { Native, std.sys.Fs } fails { Fault } {
+    let a = args.get_cloned(0) ?? V {}
+    if v.k == "pattern" {
+        let pattern = m.heap[v.id].items.clone()
+        let fields: Vec<V> = [pattern[0].clone()]
+        for x in args { fields.push(x.clone()) }
+        if (name == "sub" && (args.len()==2 || args.len()==3)) {
+            if args.len()==2 { fields.push(integer(0)) }
+        } else if args.len()!=1 || (name!="match" && name!="search" && name!="fullmatch" && name!="findall") {
+            fail error("TypeError","unsupported pattern operation")
+        }
+        fields.push(pattern.get_cloned(1) ?? integer(0))
+        return m.request("re.$name",fields)?
+    }
+    if v.k == "match" && (name == "group" || name == "groups") {
+        let items = m.heap[v.id].items.clone()
+        if name == "groups" { let rest: Vec<V> = []; for j in 1..items.len() { rest.push(items[j].clone()) }; return m.make("tuple",rest) }
+        let i = if args.is_empty() { 0 } else { a.index()? }
+        if i < 0 || i.to_u64() >= items.len() { fail error("IndexError","group") }
+        return items[i.to_u64()].clone()
+    }
+    if v.k == "connection" || v.k == "cursor" {
+        if v.k == "connection" && (name == "commit" || name == "rollback" || name == "close") {
+            return m.request("sqlite3.$name",[integer(v.i)])?
+        }
+        if name == "cursor" || name == "execute" || name == "executemany" {
+            let cur = if v.k == "cursor" { v.clone() } else { m.make("cursor",[]) }
+            cur.i = v.i
+            let rows = m.make("list",[])
+            if name == "execute" {
+                let fields: Vec<V> = [integer(v.i)]
+                for item in args { fields.push(item.clone()) }
+                rows = m.request("sqlite3.execute",fields)?
+            } else if name == "executemany" {
+                for row in m.iterate(args[1])? {
+                    rows = m.request("sqlite3.execute",[integer(v.i),a.clone(),row.clone()])?
+                }
+            }
+            let items = m.iterate(rows)?
+            for i in 0..items.len() { items[i].k = "tuple" }
+            m.heap[cur.id] = Bag { items }
+            return cur
+        }
+        if v.k == "cursor" {
+            let at = m.heap[v.id].offset
+            let end = m.heap[v.id].items.len()
+            if name == "close" { m.heap[v.id].offset = end; return V {} }
+            if name == "fetchone" {
+                if at == end { return V {} }
+                m.heap[v.id].offset += 1
+                return m.heap[v.id].items[at].clone()
+            }
+            if name == "fetchall" {
+                m.heap[v.id].offset = end
+                let rest: Vec<V> = []
+                for i in at..end { rest.push(m.heap[v.id].items[i].clone()) }
+                return m.make("list",rest)
+            }
+        }
+    }
+    m.method(v,name,args)?
+}

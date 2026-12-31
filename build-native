@@ -1,0 +1,29 @@
+#!/bin/sh
+# Compile a script in an isolated Blood package. The migration frontend
+# provides a build-time fallback when static specialization is unavailable.
+set -eu
+if [ "$#" != 2 ]; then
+    echo 'usage: ./build-native SOURCE.py OUTPUT' >&2
+    exit 2
+fi
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$2" in
+    /*) output=$2 ;;
+    *) output=$PWD/$2 ;;
+esac
+if [ -L "$output" ] || { [ -e "$output" ] && [ ! -f "$output" ]; } || [ "$1" -ef "$output" ]; then
+    echo 'choose a separate executable output path' >&2
+    exit 2
+fi
+tmp=$(mktemp -d)
+stage=''
+trap 'rm -rf "$tmp"; if [ -n "$stage" ]; then rm -rf "$stage"; fi' EXIT
+stage=$(mktemp -d "$(dirname "$output")/.pyblood.XXXXXXXX")
+echo 'Package { name: "translated", version: "0.1.0", entry: "translated.main" }' > "$tmp/package.blood"
+if ! "$root/bin/pyblood" --emit-blood "$1" > "$tmp/main.blood" 2>"$tmp/typed.log"; then
+    echo "Using the Python AST migration frontend for $1" >&2
+    "$root/migrate" "$1" > "$tmp/main.blood" || { cat "$tmp/typed.log" >&2; exit 1; }
+    "${PYTHON:-python3}" -B "$root/migration/package.py" "$tmp"
+fi
+(cd "$tmp" && blood build translated.main --release -o "$stage/program")
+mv -f "$stage/program" "$output"

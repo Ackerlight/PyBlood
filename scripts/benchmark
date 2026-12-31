@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHON=${PYTHON:-python3}
+mkdir -p bin
+blood --version
+blood build cli.main --release -o bin/pyblood
+tests/native.sh
+./build-native tests/startup.py bin/startup
+blood build bench.main --release -o bin/measure
+"$PYTHON" -B bench/compare.py --blood --startup
+"$PYTHON" -B bench/application.py

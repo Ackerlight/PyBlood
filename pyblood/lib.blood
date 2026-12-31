@@ -1,0 +1,271 @@
+namespace pyblood
+
+pub struct Problem { line: u64, message: str }
+
+@derive(Eq)
+pub enum Value {
+    Number { n: i64 }
+    Text { s: str }
+    Flag { b: bool }
+    Null
+}
+
+pub fn Value.display(v: Value) -> str {
+    match v {
+        .Number { n } => "$n",
+        .Text { s } => s.clone(),
+        .Flag { b } => if b { "True" } else { "False" },
+        .Null => "None",
+    }
+}
+
+pub fn Value.truth(v: Value) -> bool {
+    match v {
+        .Number { n } => n != 0,
+        .Text { s } => !s.is_empty(),
+        .Flag { b } => b,
+        .Null => false,
+    }
+}
+
+pub struct Command { line: u64, name: str, args: Vec<Value> }
+pub struct Output { vars: Map<str, Value>, commands: Vec<Command> }
+
+priv enum Op {
+    Push { v: Value }
+    Load { key: str }
+    Store { key: str }
+    Binary { symbol: str }
+    Unary { symbol: str }
+    Call { name: str, count: u64 }
+    Jump
+    Branch { looping: bool, alternate: bool }
+}
+priv struct Instruction { line: u64, op: Op, target: u64 = 0 }
+pub struct Program { priv code: Vec<Instruction> }
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn letter(c: u8) -> bool {
+    c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+priv fn identifier(s: str) -> bool {
+    !s.is_empty() && letter(s.byte(0)) && !" False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield ".contains(" $s ")
+}
+
+priv struct Row { line: u64, indent: u64, words: Vec<str> }
+priv fn scan(s: str, line: u64, extended: bool) -> Row fails { Problem } {
+    let i: u64 = 0
+    while i < s.len() && s.byte(i) == ' ' { i += 1 }
+    let indent = i
+    let words: Vec<str> = []
+    while i < s.len() {
+        let start = i
+        let c = s.byte(i)
+        if c == '#' { break }
+        i += 1
+        if c == ' ' { continue }
+        if letter(c) {
+            while i < s.len() && (letter(s.byte(i)) || digit(s.byte(i))) { i += 1 }
+        } else if digit(c) || (extended && c == 46 && i < s.len() && digit(s.byte(i))) {
+            while i < s.len() && digit(s.byte(i)) { i += 1 }
+            if extended && c != 46 && i < s.len() && s.byte(i) == 46 {
+                i += 1
+                while i < s.len() && digit(s.byte(i)) { i += 1 }
+            }
+            if extended && i < s.len() && (s.byte(i) == 101 || s.byte(i) == 69) {
+                i += 1
+                if i < s.len() && (s.byte(i) == 43 || s.byte(i) == 45) { i += 1 }
+                while i < s.len() && digit(s.byte(i)) { i += 1 }
+            }
+        } else if c == 34 || c == 39 {
+            let buf = std.bytes.Bytes.new()
+            while i < s.len() && s.byte(i) != c {
+                let ch = s.byte(i)
+                i += 1
+                if ch == 92 && i < s.len() {
+                    let esc = s.byte(i)
+                    i += 1
+                    if esc == 'n' { buf.push_byte(10) }
+                    else if esc == 't' { buf.push_byte(9) }
+                    else if esc == 34 || esc == 39 || esc == 92 { buf.push_byte(esc) }
+                    else { fail Problem { line, message: "unsupported escape" } }
+                } else { buf.push_byte(ch) }
+            }
+            if i == s.len() { fail Problem { line, message: "unterminated string" } }
+            i += 1
+            let content = buf.to_str() ?? ""
+            words.push("\"$content")
+            continue
+        } else {
+            if c >= 128 || (!"+-*%=!<>():,.".contains(s[start..i]) && !(extended && "/[]{};".contains(s[start..i]))) {
+                fail Problem { line, message: "unsupported character at byte $start" }
+            }
+            if extended && i < s.len() && ((c == 45 && s.byte(i) == 62) || ((c == 42 || c == 47) && s.byte(i) == c)) { i += 1 }
+            else if i < s.len() && s.byte(i) == 61 && "+-*%/=!<>".contains(s[start..i]) { i += 1 }
+        }
+        words.push(s[start..i].clone())
+    }
+    Row { line, indent, words }
+}
+
+priv struct Parser { row: Row, pos: u64 = 0, code: Vec<Instruction> }
+priv fn Parser.peek(p: Parser) -> str { p.row.words.get_cloned(p.pos) ?? "" }
+priv fn Parser.eat(mut p: Parser, s: str) -> bool {
+    if p.peek() != s { return false }
+    p.pos += 1
+    true
+}
+priv fn Parser.require_token(mut p: Parser, s: str) fails { Problem } {
+    if !p.eat(s) { fail Problem { line: p.row.line, message: "expected '$s'" } }
+}
+priv fn Parser.emit(mut p: Parser, move op: Op) {
+    p.code.push(Instruction { line: p.row.line, op })
+}
+priv fn precedence(s: str) -> u64 {
+    match s {
+        "==" | "!=" | "<" | ">" | "<=" | ">=" => 1,
+        "+" | "-" => 2,
+        "*" | "%" => 3,
+        _ => 0,
+    }
+}
+priv fn Parser.expr(mut p: Parser, minimum: u64, depth: u64) fails { Problem } {
+    let line = p.row.line
+    let t = p.peek()
+    if depth > 64 || t.is_empty() { fail Problem { line, message: "missing or too deeply nested expression" } }
+    p.pos += 1
+    if t == "(" {
+        p.expr(1, depth + 1)?
+        p.require_token(")")?
+    } else if t == "-" || (t == "not" && minimum == 1) {
+        p.expr(if t == "-" { 4 } else { 1 }, depth + 1)?
+        p.emit(.Unary { symbol: t })
+    } else if t == "True" || t == "False" {
+        p.emit(.Push { v: .Flag { b: t == "True" } })
+    } else if t == "None" {
+        p.emit(.Push { v: .Null })
+    } else if t.starts_with("\"") {
+        p.emit(.Push { v: .Text { s: t[1..t.len()].clone() } })
+    } else if digit(t.byte(0)) {
+        let n = std.num.parse_i64(t) ?? -1
+        if n < 0 || (n != 0 && t.starts_with("0")) { fail Problem { line, message: "invalid integer" } }
+        p.emit(.Push { v: .Number { n } })
+    } else if identifier(t) {
+        p.emit(.Load { key: t })
+    } else { fail Problem { line, message: "unexpected token '$t'" } }
+    let compared = false
+    loop {
+        let symbol = p.peek()
+        let rank = precedence(symbol)
+        if rank < minimum { break }
+        if compared { fail Problem { line, message: "chained comparisons unsupported" } }
+        compared = rank == 1
+        p.pos += 1
+        p.expr(rank + 1, depth + 1)?
+        p.emit(.Binary { symbol })
+    }
+}
+
+priv fn Parser.simple(mut p: Parser, move name: str) fails { Problem } {
+    let line = p.row.line
+    if name == "pass" { return }
+    if !identifier(name) { fail Problem { line, message: "unsupported statement '$name'" } }
+    let op = p.peek()
+    if op == "=" || op == "+=" || op == "-=" || op == "*=" || op == "%=" {
+        p.pos += 1
+        if op != "=" { p.emit(.Load { key: name.clone() }) }
+        p.expr(1, 0)?
+        if op != "=" { p.emit(.Binary { symbol: op[0..1].clone() }) }
+        p.emit(.Store { key: name })
+        return
+    }
+    let path = name
+    while p.eat(".") {
+        let field = p.peek()
+        if !identifier(field) { fail Problem { line, message: "expected method name" } }
+        path.push(".$field")
+        p.pos += 1
+    }
+    p.require_token("(")?
+    let count: u64 = 0
+    while !p.eat(")") {
+        p.expr(1, 0)?
+        count += 1
+        if !p.eat(",") { p.require_token(")")?; break }
+    }
+    p.emit(.Call { name: path, count })
+}
+
+priv fn Parser.finish(p: Parser) fails { Problem } {
+    if p.pos != p.row.words.len() {
+        fail Problem { line: p.row.line, message: "unexpected token '${p.peek()}'" }
+    }
+}
+
+priv fn Parser.body(mut p: Parser, rows: Vec<Row>, mut at: u64, indent: u64, depth: u64) fails { Problem } {
+    p.require_token(":")?
+    p.finish()?
+    if at >= rows.len() || rows[at].indent <= indent || depth >= 64 {
+        fail Problem { line: p.row.line, message: "expected indented block (maximum depth 64)" }
+    }
+    let child = rows[at].indent
+    p.block(rows, mut at, child, depth + 1)?
+}
+
+priv fn Parser.block(mut p: Parser, rows: Vec<Row>, mut at: u64, indent: u64, depth: u64) fails { Problem } {
+    while at < rows.len() && rows[at].indent >= indent {
+        p.row = rows[at].clone()
+        if p.row.indent != indent { fail Problem { line: p.row.line, message: "unexpected indentation" } }
+        at += 1
+        p.pos = 1
+        let first = p.row.words[0].clone()
+        if first != "if" && first != "while" {
+            p.simple(first)?
+            p.finish()?
+            continue
+        }
+        let start = p.code.len()
+        p.expr(1, 0)?
+        let branch = p.code.len()
+        p.emit(.Branch { looping: first == "while", alternate: false })
+        p.body(rows, mut at, indent, depth)?
+        if first == "while" {
+            p.emit(.Jump)
+            let last = p.code.len() - 1
+            p.code[last].target = start
+        } else if at < rows.len() && rows[at].indent == indent && rows[at].words[0] == "else" {
+            p.row = rows[at].clone()
+            p.pos = 1
+            at += 1
+            let jump = p.code.len()
+            p.emit(.Jump)
+            p.code[branch].op = .Branch { looping: false, alternate: true }
+            p.code[branch].target = jump + 1
+            p.body(rows, mut at, indent, depth)?
+            let end = p.code.len()
+            p.code[jump].target = end
+            continue
+        }
+        let end = p.code.len()
+        p.code[branch].target = end
+    }
+}
+
+/// Parse the entire source before any script instructions run.
+pub fn compile(source: str) -> Program fails { Problem } {
+    let rows: Vec<Row> = []
+    let line: u64 = 0
+    for s in source.replace("\r\n", "\n").lines() {
+        line += 1
+        let row = scan(s, line, false)?
+        if !row.words.is_empty() { rows.push(row) }
+    }
+    let parser = Parser { row: Row { line: 0, indent: 0, words: [] }, code: [] }
+    let at: u64 = 0
+    parser.block(rows, mut at, 0, 0)?
+    Program { code: parser.code }
+}
+
+pub fn extended_words(s: str, line: u64) -> Vec<str> fails { Problem } {
+    scan(s, line, true)?.words
+}

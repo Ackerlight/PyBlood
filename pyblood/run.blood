@@ -1,0 +1,91 @@
+namespace pyblood
+
+priv fn number(v: Value, line: u64) -> i64 fails { Problem } {
+    match v {
+        .Number { n } => n,
+        .Flag { b } => if b { 1 } else { 0 },
+        _ => { fail Problem { line, message: "expected integer" } },
+    }
+}
+
+priv fn equal(a: Value, b: Value) -> bool {
+    if a is .Flag { .. } && b is .Number { .. } { return a.truth() && b == Value.Number { n: 1 } || !a.truth() && b == Value.Number { n: 0 } }
+    if b is .Flag { .. } && a is .Number { .. } { return equal(b, a) }
+    a == b
+}
+
+priv fn binary(a: Value, b: Value, op: str, line: u64) -> Value fails { Problem, std.Overflow } {
+    if op == "==" || op == "!=" { return .Flag { b: equal(a, b) == (op == "==") } }
+    if op == "+" && a is .Text { s: left } && b is .Text { s: right } {
+        if left.len() + right.len() > 1048576 { fail Problem { line, message: "string limit exceeded" } }
+        return .Text { s: "$left$right" }
+    }
+    let x = number(a, line)?
+    let y = number(b, line)?
+    match op {
+        "<" => .Flag { b: x < y },
+        ">" => .Flag { b: x > y },
+        "<=" => .Flag { b: x <= y },
+        ">=" => .Flag { b: x >= y },
+        "+" => .Number { n: x.checked_add(y)? },
+        "-" => .Number { n: x.checked_sub(y)? },
+        "*" => .Number { n: x.checked_mul(y)? },
+        _ => {
+            if y == 0 { fail Problem { line, message: "modulo by zero" } }
+            let r: i64 = if y == -1 { 0 } else { x % y }
+            .Number { n: if r != 0 && (r < 0) != (y < 0) { r + y } else { r } }
+        },
+    }
+}
+
+/// Run with fresh or host-supplied globals. No effects are dispatched during evaluation.
+pub fn Program.run(p: Program, move vars: Map<str, Value>, budget: u64) -> Output fails { Problem } {
+    let stack: Vec<Value> = []
+    let commands: Vec<Command> = []
+    let pc: u64 = 0
+    let steps: u64 = 0
+    while pc < p.code.len() {
+        let ins = p.code[pc]
+        let line = ins.line
+        if steps >= budget { fail Problem { line, message: "instruction budget exhausted" } }
+        steps += 1
+        pc += 1
+        match ins.op {
+            .Push { v } => stack.push(v.clone()),
+            .Load { key } => {
+                let .Some(v) = vars.lookup(key) else { fail Problem { line, message: "undefined variable '$key'" } }
+                stack.push(v)
+            },
+            .Store { key } => vars.insert(key.clone(), stack.pop() ?? Value.Null),
+            .Jump => { pc = ins.target },
+            .Branch { .. } => { if !(stack.pop() ?? Value.Null).truth() { pc = ins.target } },
+            .Call { name, count } => {
+                let args = stack
+                stack = []
+                if args.len() != count { fail Problem { line, message: "invalid argument stack" } }
+                commands.push(Command { line, name: name.clone(), args })
+            },
+            .Unary { symbol } => {
+                let v = stack.pop() ?? Value.Null
+                if symbol == "not" { stack.push(.Flag { b: !v.truth() }) }
+                else {
+                    let n = number(v, line)?.checked_neg() catch {
+                        std.Overflow { .. } => { fail Problem { line, message: "integer overflow" } },
+                        _ => ?,
+                    }
+                    stack.push(.Number { n })
+                }
+            },
+            .Binary { symbol } => {
+                let b = stack.pop() ?? Value.Null
+                let a = stack.pop() ?? Value.Null
+                let v = binary(a, b, symbol, line) catch {
+                    std.Overflow { .. } => { fail Problem { line, message: "integer overflow" } },
+                    _ => ?,
+                }
+                stack.push(v)
+            },
+        }
+    }
+    Output { vars, commands }
+}

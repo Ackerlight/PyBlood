@@ -1,0 +1,776 @@
+namespace translated
+
+// Generated functions share a per-run object heap. Container references are
+// stable indices, including when another object is added during iteration.
+priv struct Fault { kind: str, message: str }
+priv fn error(kind: str, message: str) -> Fault { Fault { kind: kind.clone(), message: message.clone() } }
+priv struct V { k: str = "NoneType", s: str = "", i: i64 = 0, x: f64 = 0.0, id: u64 = 0 }
+priv fn integer(n: i64) -> V { V { k: "int", i: n } }
+priv fn real(n: f64) -> V { V { k: "float", x: n } }
+priv fn string(s: str) -> V { V { k: "str", s: s.clone() } }
+priv fn flag(b: bool) -> V { V { k: "bool", i: if b { 1 } else { 0 } } }
+priv fn path(s: str) -> V { V { k: "Path", s: s.clone() } }
+priv fn V.num(v: V) -> bool { v.k == "int" || v.k == "float" || v.k == "bool" }
+priv fn V.floatval(v: V) -> f64 fails { Fault } {
+    if !v.num() { fail error("TypeError", "expected number, got ${v.k}") }
+    if v.k == "float" { v.x } else { v.i.to_f64() }
+}
+priv fn V.index(v: V) -> i64 fails { Fault } {
+    if v.k != "int" && v.k != "bool" { fail error("TypeError", "integer required") }
+    v.i
+}
+priv fn V.text(v: V) -> str fails { Fault } {
+    if v.k != "str" && v.k != "Path" { fail error("TypeError", "string or path required") }
+    v.s.clone()
+}
+priv struct Bag { keys: Vec<V> = [], items: Vec<V> = [], mode: str = "", offset: u64 = 0 }
+priv struct Machine {
+    problem: str = ""
+    heap: Vec<Bag> = []
+    globals: Map<str, V> = Map.new()
+    rng: std.rand.Rng = std.rand.Rng { state: 1 }
+}
+priv fn Machine.make(mut m: Machine, k: str, move items: Vec<V>) -> V {
+    let id = m.heap.len()
+    m.heap.push(Bag { items })
+    V { k: k.clone(), id }
+}
+priv fn Machine.lookup(m: Machine, name: str) -> V fails { Fault } {
+    let .Some(x) = m.globals.lookup(name) else { fail error("NameError", name) }
+    x
+}
+priv fn local(vars: Map<str,V>, name: str) -> V fails { Fault } {
+    let .Some(x) = vars.lookup(name) else { fail error("UnboundLocalError", name) }
+    x
+}
+priv fn Machine.truth(m: Machine, v: V) -> bool {
+    match v.k {
+        "NoneType" => false, "bool" | "int" => v.i != 0, "float" => v.x != 0.0,
+        "str" => !v.s.is_empty(),
+        "dict" | "tuple" | "list" | "ndarray" | "bytes" => !m.heap[v.id].items.is_empty(),
+        _ => true,
+    }
+}
+priv fn chars(s: str) -> Vec<V> {
+    let out: Vec<V> = []
+    for c in s.chars() { let part = ""; std.text.push_char(mut part, c); out.push(string(part)) }
+    out
+}
+priv fn Machine.iterate(m: Machine, v: V) -> Vec<V> fails { Fault } {
+    match v.k {
+        "list" | "tuple" | "ndarray" | "bytes" => m.heap[v.id].items.clone(),
+        "dict" => m.heap[v.id].keys.clone(),
+        "str" => chars(v.s),
+        _ => { fail error("TypeError", "not iterable: ${v.k}") },
+    }
+}
+priv fn Machine.length(m: Machine, v: V) -> u64 fails { Fault } {
+    if v.k == "str" { return chars(v.s).len() }
+    if v.k == "ndarray" || v.k == "bytes" || v.k == "list" || v.k == "tuple" || v.k == "dict" { return m.heap[v.id].items.len() }
+    fail error("TypeError", "no length for ${v.k}")
+}
+priv fn Machine.show(m: Machine, v: V, repr: bool, depth: u64) -> str fails { Fault } {
+    if depth > 64 { fail error("RecursionError", "circular container") }
+    match v.k {
+        "NoneType" => "None",
+        "bool" => if v.i != 0 { "True" } else { "False" },
+        "int" => "${v.i}",
+        "float" => "${v.x}",
+        "str" => if repr {
+            let body = v.s.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t").replace("\r", "\\r")
+            if body.contains("'") && !body.contains("\"") { "\"$body\"" }
+            else { let esc = body.replace("'", "\\'"); "'$esc'" }
+        } else { v.s.clone() },
+        "Path" | "exception" => v.s.clone(),
+        "dict" | "tuple" | "list" | "ndarray" | "bytes" => {
+            let bag = m.heap[v.id]
+            let parts: Vec<str> = []
+            for i in 0..bag.items.len() {
+                let item = m.show(bag.items[i], true, depth + 1)?
+                if v.k == "dict" {
+                    let key = m.show(bag.keys[i], true, depth + 1)?
+                    parts.push("$key: $item")
+                } else { parts.push(item) }
+            }
+            let body = std.text.join(parts, ", ")
+            if v.k == "dict" { "{$body}" }
+            else if v.k == "tuple" { if parts.len() == 1 { "($body,)" } else { "($body)" } }
+            else { "[$body]" }
+        },
+        _ => "<${v.k}>",
+    }
+}
+priv fn Machine.same(m: Machine, a: V, b: V, depth: u64) -> bool {
+    if depth > 64 { return false }
+    if a.num() && b.num() {
+        if a.k == "float" || b.k == "float" { return (a.floatval() ?? 0.0) == (b.floatval() ?? 0.0) }
+        return a.i == b.i
+    }
+    if a.k != b.k { return false }
+    if a.k == "bytes" || a.k == "ndarray" || a.k == "list" || a.k == "tuple" || a.k == "dict" {
+        let x = m.heap[a.id]
+        let y = m.heap[b.id]
+        if x.items.len() != y.items.len() { return false }
+        for i in 0..x.items.len() {
+            let j = if a.k == "dict" { m.find(b, x.keys[i]) } else { i }
+            if j == y.items.len() || !m.same(x.items[i], y.items[j], depth + 1) { return false }
+        }
+        return true
+    }
+    a.id == b.id && a.s == b.s
+}
+priv fn Machine.find(m: Machine, a: V, key: V) -> u64 {
+    let keys = m.heap[a.id].keys
+    for i in 0..keys.len() { if m.same(keys[i], key, 0) { return i } }
+    keys.len()
+}
+priv fn position(n: u64, key: V) -> u64 fails { Fault } {
+    let i = key.index()?
+    if i < 0 { i += n.to_i64() }
+    if i < 0 || i.to_u64() >= n { fail error("IndexError", "index out of range") }
+    i.to_u64()
+}
+priv fn Machine.get(m: Machine, a: V, key: V) -> V fails { Fault } {
+    if a.k=="ndarray" && key.k=="tuple" {
+        let obj=a.clone()
+        for part in m.iterate(key)? { obj=m.get(obj,part)? }
+        return obj
+    }
+    if a.k == "str" { let parts = chars(a.s); return parts[position(parts.len(), key)?].clone() }
+    if a.k == "bytes" || a.k == "ndarray" || a.k == "list" || a.k == "tuple" { return m.heap[a.id].items[position(m.heap[a.id].items.len(), key)?].clone() }
+    if a.k != "dict" && !a.k.starts_with("object.") { fail error("TypeError", "cannot index ${a.k}") }
+    let i = m.find(a, key)
+    if i>=m.heap[a.id].items.len() && m.heap[a.id].mode=="Counter" { return integer(0) }
+    if i >= m.heap[a.id].items.len() { fail error("KeyError", m.show(key, true, 0)?) }
+    m.heap[a.id].items[i].clone()
+}
+priv fn Machine.put(mut m: Machine, a: V, key: V, v: V) fails { Fault } {
+    if a.k=="ndarray" && key.k=="tuple" {
+        let parts=m.iterate(key)?
+        if parts.is_empty() { fail error("IndexError","empty array index") }
+        let obj=a.clone()
+        for j in 0..parts.len()-1 { obj=m.get(obj,parts[j])? }
+        m.put(obj,parts[parts.len()-1],v)?
+        return
+    }
+    if a.k == "list" || a.k == "ndarray" {
+        let i = position(m.heap[a.id].items.len(), key)?
+        m.heap[a.id].items[i] = v.clone()
+        return
+    }
+    if a.k != "dict" && !a.k.starts_with("object.") { fail error("TypeError", "cannot assign to ${a.k}") }
+    if key.k == "list" || key.k == "dict" { fail error("TypeError", "unhashable key") }
+    let i = m.find(a, key)
+    if i == m.heap[a.id].keys.len() {
+        m.heap[a.id].keys.push(key.clone())
+        m.heap[a.id].items.push(v.clone())
+    } else { m.heap[a.id].items[i] = v.clone() }
+}
+priv fn bound(v: V, n: i64, reverse: bool, fallback: i64) -> i64 fails { Fault } {
+    if v.k == "NoneType" { return fallback }
+    let i = v.index()?
+    if i < 0 { i += n }
+    if reverse { std.num.clamp(i, -1, n - 1) } else { std.num.clamp(i, 0, n) }
+}
+priv fn Machine.slice(mut m: Machine, a: V, lo: V, hi: V, by: V) -> V fails { Fault } {
+    if a.k != "ndarray" && a.k != "bytes" && a.k != "list" && a.k != "tuple" && a.k != "str" { fail error("TypeError", "invalid slice") }
+    let values = m.iterate(a)?
+    let n = values.len().to_i64()
+    let step = if by.k == "NoneType" { 1i64 } else { by.index()? }
+    if step == 0 { fail error("ValueError", "slice step is zero") }
+    let i = bound(lo, n, step < 0, if step < 0 { n - 1 } else { 0 })?
+    let end = bound(hi, n, step < 0, if step < 0 { -1 } else { n })?
+    let out: Vec<V> = []
+    let s = ""
+    while (step > 0 && i < end) || (step < 0 && i > end) {
+        if a.k == "str" { s.push(values[i.to_u64()].s) } else { out.push(values[i.to_u64()].clone()) }
+        i += step
+    }
+    if a.k == "str" { return string(s) }
+    m.make(a.k, out)
+}
+
+priv fn Machine.binary(mut m: Machine, a: V, op: str, b: V) -> V fails { Fault } {
+    if (a.k=="ndarray" || b.k=="ndarray") && op!="is" && op!="is not" { return m.elementwise(a,op,b)? }
+    if op == "==" || op == "!=" || op == "is" || op == "is not" {
+        let equal = if (op == "is" || op == "is not") && (a.k == "list" || a.k == "dict" || a.k == "tuple") { a.k == b.k && a.id == b.id } else { m.same(a,b,0) }
+        return flag(equal == (op == "==" || op == "is"))
+    }
+    if op == "in" || op == "not in" {
+        let found = false
+        if b.k == "str" { found = b.s.contains(a.text()?) }
+        else if b.k == "dict" { found = m.find(b, a) < m.heap[b.id].keys.len() }
+        else { for v in m.iterate(b)? { if m.same(v,a,0) { found = true; break } } }
+        return flag(found == (op == "in"))
+    }
+    if op == "/" && (a.k == "Path" || b.k == "Path") { return path(std.path.join(a.text()?, b.text()?)) }
+    if op == "%" && a.k == "str" {
+        let vals: Vec<V> = if b.k == "tuple" { m.iterate(b)? } else { [b.clone()] }
+        let at: u64 = 0
+        let fmt = false
+        let spec = ""
+        let out = ""
+        for ch in a.s.chars() {
+            if fmt {
+                if ch == '-' || ch == '.' || (ch >= '0' && ch <= '9') { std.text.push_char(mut spec,ch); continue }
+                fmt = false
+                if ch == '%' { out.push("%"); continue }
+                if at >= vals.len() { fail error("TypeError","missing format argument") }
+                let parts = spec.replace("-","").split(".")
+                let width = std.num.parse_u64(parts[0]) ?? 0
+                if width > 100000 { fail error("ValueError","format width") }
+                let text = ""
+                if ch == 's' || ch == 'r' { text=m.show(vals[at],ch=='r',0)? }
+                else if ch == 'd' { let n = vals[at].index()?; text="$n" }
+                else if ch == 'f' { text=fixed_decimal(vals[at],if parts.len()>1 { std.num.parse_u64(parts[1]) ?? 0 } else { 6 })? }
+                else { fail error("ValueError","unsupported format") }
+                let length = chars(text).len()
+                let pad = if width>length { std.text.repeat(" ",width-length) } else { "" }
+                if spec.starts_with("-") { out.push(text); out.push(pad) } else { out.push(pad); out.push(text) }
+                spec=""
+                at += 1
+            } else if ch == '%' { fmt = true }
+            else { std.text.push_char(mut out,ch) }
+        }
+        if fmt || at != vals.len() { fail error("TypeError","format argument mismatch") }
+        return string(out)
+    }
+    if op == "+" && a.k == b.k && (a.k == "list" || a.k == "tuple") {
+        let items = m.iterate(a)?
+        for v in m.iterate(b)? { items.push(v.clone()) }
+        return m.make(a.k, items)
+    }
+    if (a.k=="list" || a.k=="tuple") && b.k==a.k {
+        if op=="<" { return flag(m.less(a,b)?) }
+        if op==">" { return flag(m.less(b,a)?) }
+        if op=="<=" { return flag(!m.less(b,a)?) }
+        if op==">=" { return flag(!m.less(a,b)?) }
+    }
+    if op=="*" && (a.k=="list" || a.k=="tuple" || a.k=="bytes") {
+        let items=m.iterate(a)?
+        let out: Vec<V> = []
+        let count=b.index()?
+        if count>0 && !items.is_empty() {
+            for _ in 0..count.to_u64() { for item in items { out.push(item.clone()) } }
+        }
+        return m.make(a.k,out)
+    }
+    if op=="*" && a.num() && (b.k=="list" || b.k=="tuple" || b.k=="bytes" || b.k=="str") { return m.binary(b,op,a)? }
+    if op == "*" && a.k == "str" { return string(std.text.repeat(a.s, std.num.max(0, b.index()?).to_u64())) }
+    if a.k == "str" && b.k == "str" {
+        match op {
+            "+" => { return string("${a.s}${b.s}") },
+            "<" => { return flag(a.s < b.s) }, "<=" => { return flag(a.s <= b.s) },
+            ">" => { return flag(a.s > b.s) }, ">=" => { return flag(a.s >= b.s) },
+            _ => { fail error("TypeError", op) },
+        }
+    }
+    let x = a.floatval()?
+    let y = b.floatval()?
+    if y == 0.0 && (op == "/" || op == "//" || op == "%") { fail error("ZeroDivisionError", "division by zero") }
+    if a.k != "float" && b.k != "float" {
+        let i = a.i
+        let j = b.i
+        match op {
+            "<" => { return flag(i < j) }, "<=" => { return flag(i <= j) },
+            ">" => { return flag(i > j) }, ">=" => { return flag(i >= j) },
+            "|" => { return integer(i | j) },
+            "+" => { return integer(i + j) }, "-" => { return integer(i - j) }, "*" => { return integer(i * j) },
+            "//" | "%" => {
+                let r = i % j
+                let fix = r != 0 && (r < 0) != (j < 0)
+                if op == "%" { return integer(if fix { r + j } else { r }) }
+                return integer(if fix { i / j - 1 } else { i / j })
+            },
+            "**" => {
+                if j >= 0 {
+                    let n = j
+                    let base = i
+                    let z: i64 = 1
+                    while n > 0 { if n % 2 == 1 { z *= base }; n /= 2; if n > 0 { base *= base } }
+                    return integer(z)
+                }
+            },
+            _ => {},
+        }
+    }
+    match op {
+        "<" => flag(x < y), "<=" => flag(x <= y), ">" => flag(x > y), ">=" => flag(x >= y),
+        "+" => real(x+y), "-" => real(x-y), "*" => real(x*y), "/" => real(x/y),
+        "//" => real(std.f64.floor(x/y)), "%" => real(x - std.f64.floor(x/y)*y),
+        "**" => real(std.f64.pow(x,y)),
+        _ => { fail error("TypeError", op) },
+    }
+}
+priv fn Machine.unpack(m: Machine, v: V, n: u64) -> Vec<V> fails { Fault } {
+    let items = m.iterate(v)?
+    if items.len() != n { fail error("ValueError", "unpacking size mismatch") }
+    items
+}
+priv fn Machine.from_json(mut m: Machine, j: std.json.Value) -> V fails { Fault } {
+    match j {
+        .Null => V {},
+        .Bool { value } => flag(value),
+        .Str { value } => string(value),
+        .Number { .. } => {
+            if j.as_i64() is .Some(n) { return integer(n) }
+            let .Some(x) = j.as_f64() else { fail error("ValueError", "number out of range") }
+            real(x)
+        },
+        .List { items } => {
+            let vals: Vec<V> = []
+            for i in 0..j.len() { vals.push(m.from_json(items[i])?) }
+            m.make("list", vals)
+        },
+        .Object { keys, values } => {
+            let obj = m.make("dict", [])
+            for i in 0..j.len() { let val = m.from_json(values[i])?; m.put(obj, string(keys[i]), val)? }
+            obj
+        },
+    }
+}
+priv fn Machine.json(m: Machine, v: V, depth: u64) -> str fails { Fault } {
+    if depth > 64 { fail error("ValueError", "circular reference") }
+    match v.k {
+        "str" => std.json.Value.Str { value: v.s.clone() }.encode(),
+        "int" | "float" => m.show(v, false, 0)?,
+        "bool" => if v.i == 0 { "false" } else { "true" },
+        "NoneType" => "null",
+        "dict" | "list" | "tuple" | "ndarray" | "bytes" => {
+            let bag = m.heap[v.id]
+            let parts: Vec<str> = []
+            for i in 0..bag.items.len() {
+                let s = m.json(bag.items[i], depth + 1)?
+                if v.k == "dict" {
+                    let key = bag.keys[i]
+                    let q = if key.k == "str" { m.json(key, depth+1)? } else { m.json(string(m.json(key, depth+1)?), depth+1)? }
+                    parts.push("$q: $s")
+                } else { parts.push(s) }
+            }
+            let body = std.text.join(parts, ", ")
+            if v.k == "dict" { "{$body}" } else { "[$body]" }
+        },
+        _ => { fail error("TypeError", "cannot serialize ${v.k}") },
+    }
+}
+priv fn read_file(p: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let data = std.sys.Fs.read_text(p) catch {
+        _ => {
+            if !(std.sys.Fs.exists(p) ?? false) { fail error("FileNotFoundError", p) }
+            fail error("OSError", p)
+        },
+    }
+    data
+}
+priv fn write_file(p: str, s: str) needs { std.sys.Fs } fails { Fault } {
+    std.sys.write_text(p, s) catch { _ => { fail error("OSError", p) } }
+}
+priv fn Machine.method(mut m: Machine, v: V, name: str, args: Vec<V>) -> V needs { std.sys.Fs } fails { Fault } {
+    let a = args.get_cloned(0) ?? V {}
+    let b = args.get_cloned(1) ?? V {}
+    if name=="pop" && (v.k=="dict" || v.k=="list") && !args.is_empty() {
+        let i=0u64
+        if v.k=="dict" {
+            i=m.find(v,a)
+            if i==m.heap[v.id].keys.len() {
+                if args.len()==2 { return b }
+                fail error("KeyError","missing key")
+            }
+            let _=m.heap[v.id].keys.remove(i) catch { _ => { fail error("KeyError","missing key") } }
+        } else {
+            if args.len()!=1 { fail error("TypeError","list.pop") }
+            i=position(m.heap[v.id].items.len(),a)?
+        }
+        let val=m.heap[v.id].items.remove(i) catch { _ => { fail error("IndexError","pop") } }
+        return val
+    }
+    if name=="copy" {
+        let seen: Map<str,V> = Map.new()
+        return m.duplicate(v,v.k=="ndarray",mut seen)?
+    }
+    if v.k=="sha256" {
+        if name=="update" {
+            for byte in m.raw_bytes(a)? { m.heap[v.id].items.push(integer(byte.to_i64())) }
+            return V {}
+        }
+        if name=="digest" || name=="hexdigest" {
+            let data=v.clone()
+            data.k="bytes"
+            let hash=std.crypto.sha256(m.raw_bytes(data)?)
+            let dig=m.octets(hash)
+            if name=="digest" { return dig }
+            return m.method(dig,"hex",[])?
+        }
+    }
+    if (v.k=="bytes" && name=="decode") || (v.k=="str" && name=="encode") {
+        if !args.is_empty() && a.s!="utf-8" && a.s!="utf8" && a.s!="ascii" { fail error("ValueError","unsupported codec") }
+        let buf=if v.k=="bytes" { m.raw_bytes(v)? } else { std.bytes.of_str(v.s) }
+        if a.s=="ascii" { for byte in buf { if byte>127 { fail error("ValueError","invalid ASCII") } } }
+        if name=="encode" { return m.octets(buf) }
+        let text=std.text.from_utf8(buf) catch { _ => { fail error("ValueError","invalid UTF-8") } }
+        return string(text)
+    }
+    if name=="most_common" && v.k=="dict" && m.heap[v.id].mode=="Counter" {
+        let pairs: Vec<V> = []
+        let bag=m.heap[v.id].clone()
+        for i in 0..bag.items.len() { pairs.push(m.make("tuple",[bag.keys[i].clone(),bag.items[i].clone()])) }
+        let seq=m.make("list",pairs)
+        let result=m.ordered(seq,bag.items,true,false)?
+        if args.is_empty() { return result }
+        return m.slice(result,V {},integer(std.num.max(0,a.index()?)),V {})?
+    }
+    if v.k=="bytes" && name=="hex" {
+        let digits="0123456789abcdef"
+        let text=""
+        for byte in m.iterate(v)? { let x=byte.i.to_u64()/16; let y=byte.i.to_u64()%16; text.push(digits[x..x+1]); text.push(digits[y..y+1]) }
+        return string(text)
+    }
+    if v.k == "ndarray" {
+        if name=="tolist" { return m.tensor(v,"tolist")? }
+        if name=="astype" { return m.tensor(v,a.text()?)? }
+        if name=="sum" || name=="mean" || name=="min" || name=="max" { return m.reduce_array(v,name)? }
+        let dims = m.shape(v)
+        if name=="ndim" { return integer(dims.len().to_i64()) }
+        if name=="shape" { return m.make("tuple",dims) }
+        if name=="size" { let n = 1i64; for d in dims { n *= d.i }; return integer(n) }
+    }
+    if v.k == "dict" && (name=="name" || name=="size" || name=="shape" || name=="ndim") { return m.get(v,string(name))? }
+    if (v.k == "list" || v.k == "tuple") && name=="index" {
+        for i in 0..m.heap[v.id].items.len() { if m.same(m.heap[v.id].items[i],a,0) { return integer(i.to_i64()) } }
+        fail error("ValueError","missing item")
+    }
+    if v.k == "str" && name=="rsplit" {
+        let sep = a.text()?
+        if sep.is_empty() { fail error("ValueError","empty separator") }
+        let parts = v.s.split(sep)
+        let limit = b.index()?
+        let n = if limit<0 || limit>=parts.len().to_i64() { 1u64 } else { parts.len()-limit.to_u64() }
+        let head: Vec<str> = []
+        for i in 0..n { head.push(parts[i].clone()) }
+        let result: Vec<V> = [string(std.text.join(head,sep))]
+        for i in n..parts.len() { result.push(string(parts[i])) }
+        return m.make("list",result)
+    }
+    if v.k == "dict" {
+        if name == "clear" { m.heap[v.id].keys.clear(); m.heap[v.id].items.clear(); return V {} }
+        if name == "update" && a.k == "dict" {
+            let src = m.heap[a.id].clone()
+            for i in 0..src.keys.len() { m.put(v, src.keys[i], src.items[i])? }
+            return V {}
+        }
+        if name == "get" || name == "setdefault" {
+            let i = m.find(v,a)
+            if i < m.heap[v.id].items.len() { return m.heap[v.id].items[i].clone() }
+            if name == "setdefault" { m.put(v,a,b)? }
+            return b
+        }
+        if name == "items" || name == "keys" || name == "values" {
+            let out: Vec<V> = []
+            for i in 0..m.heap[v.id].items.len() {
+                let k = m.heap[v.id].keys[i].clone()
+                let x = m.heap[v.id].items[i].clone()
+                if name == "items" { out.push(m.make("tuple", [k,x])) }
+                else if name == "keys" { out.push(k) } else { out.push(x) }
+            }
+            return m.make("list", out)
+        }
+    }
+    if v.k == "list" {
+        if name=="insert" {
+            let n=m.heap[v.id].items.len().to_i64()
+            let i=bound(a,n,false,0)?
+            m.heap[v.id].items.insert(i.to_u64(),b.clone()) catch { _ => { fail error("IndexError","insert") } }
+            return V {}
+        }
+        if name == "append" { m.heap[v.id].items.push(a); return V {} }
+        if name == "extend" { let vals = m.iterate(a)?; for item in vals { m.heap[v.id].items.push(item.clone()) }; return V {} }
+        if name == "pop" && args.is_empty() {
+            let r = m.heap[v.id].items.pop() catch { _ => { fail error("IndexError", "empty list") } }
+            return r
+        }
+    }
+    if v.k == "str" {
+        match name {
+            "count" => {
+                let part = a.text()?
+                if part.is_empty() { return integer(chars(v.s).len().to_i64()+1) }
+                return integer(v.s.split(part).len().to_i64()-1)
+            },
+            "find" => {
+                let part = a.text()?
+                let start = bound(b,chars(v.s).len().to_i64(),false,0)?
+                let text = if args.len() == 1 { v.s.clone() } else { m.slice(v,b,V {},V {})?.s }
+                let pos = text.find(part) catch { _ => { return integer(-1) } }
+                return integer(start+chars(text[0..pos]).len().to_i64())
+            },
+            "lower" => { return string(std.text.lower(v.s)) },
+            "upper" => { return string(std.text.upper(v.s)) },
+            "lstrip" => { return string(std.text.trim_start(v.s)) },
+            "rstrip" => { return string(std.text.trim_end(v.s)) },
+            "strip" => { return string(v.s.trim()) },
+            "startswith" | "endswith" => {
+                let parts: Vec<V> = if a.k=="tuple" { m.iterate(a)? } else { [a.clone()] }
+                for part in parts {
+                    if (name=="startswith" && v.s.starts_with(part.text()?)) || (name=="endswith" && v.s.ends_with(part.text()?)) { return flag(true) }
+                }
+                return flag(false)
+            },
+            "replace" => { return string(v.s.replace(a.text()?,b.text()?)) },
+            "join" => {
+                let parts: Vec<str> = []
+                for item in m.iterate(a)? { parts.push(item.text()?) }
+                return string(std.text.join(parts, v.s))
+            },
+            "split" | "splitlines" => {
+                let vals: Vec<V> = []
+                let sep = if name == "splitlines" { "\n" } else if args.is_empty() { " " } else { a.text()? }
+                if sep.is_empty() { fail error("ValueError", "empty separator") }
+                let lines = if name == "splitlines" { v.s.lines() } else { v.s.split(sep) }
+                for s in lines { if !args.is_empty() || name == "splitlines" || !s.is_empty() { vals.push(string(s)) } }
+                return m.make("list", vals)
+            },
+            _ => {},
+        }
+    }
+    if v.k == "Path" {
+        match name {
+            "exists" => { return flag(std.sys.Fs.exists(v.s) ?? false) },
+            "is_file" | "is_dir" => {
+                let st = std.sys.Fs.stat(v.s) catch { _ => { return flag(false) } }
+                return flag(if name == "is_dir" { st.kind == .Dir } else { st.kind == .File })
+            },
+            "read_text" => { return string(read_file(v.s)?) },
+            "write_text" => { let s = a.text()?; write_file(v.s,s)?; return integer(chars(s).len().to_i64()) },
+            "resolve" => { let cwd = std.sys.Fs.resolve(".") ?? "."; return path(std.sys.Fs.resolve(v.s) ?? std.path.normalize(std.path.join(cwd,v.s))) },
+            "joinpath" => { return path(std.path.join(v.s,a.text()?)) },
+            "parent" => { return path(std.path.parent(v.s) ?? ".") },
+            "name" => { return string(std.path.file_name(v.s) ?? "") },
+            "suffix" => { let ext = std.path.extension_in(std.path.host_flavor(), v.s) ?? ""; return string(if ext.is_empty() { "" } else { ".$ext" }) },
+            "mkdir" => { std.sys.Fs.make_dir_all(v.s) catch { _ => { fail error("OSError", v.s) } }; return V {} },
+            _ => {},
+        }
+    }
+    if v.k == "file" {
+        let mode = m.heap[v.id].mode.clone()
+        if name == "close" { m.heap[v.id].mode = ""; return V {} }
+        if mode.is_empty() { fail error("ValueError", "closed file") }
+        if name=="read" && mode=="rb" {
+            let data = std.sys.Fs.read_regular_bounded(v.s,67108864) catch { _ => { fail error("OSError",v.s) } }
+            let bytes: Vec<V> = []
+            let at = std.num.min(m.heap[v.id].offset,data.len())
+            for i in at..data.len() { bytes.push(integer(data.view_of()[i].to_i64())) }
+            m.heap[v.id].offset = data.len()
+            return m.make("bytes",bytes)
+        }
+        if name=="write" && (mode=="wb" || mode=="ab") {
+            if a.k!="bytes" { fail error("TypeError","expected bytes") }
+            let data = std.sys.Fs.read_regular_bounded(v.s,67108864) catch { _ => { fail error("OSError",v.s) } }
+            let buf = std.bytes.Bytes.into_vec(move data)
+            for x in m.iterate(a)? { buf.push(x.i.to_u8()) }
+            std.sys.Fs.write_atomic(v.s,buf) catch { _ => { fail error("OSError",v.s) } }
+            return integer(m.length(a)?.to_i64())
+        }
+        if name == "read" && mode == "r" {
+            let data = read_file(v.s)?
+            let start = std.num.min(m.heap[v.id].offset, data.len())
+            m.heap[v.id].offset = data.len()
+            return string(data[start..data.len()].clone())
+        }
+        if name == "write" && (mode == "w" || mode == "a") {
+            let s = a.text()?
+            let before = read_file(v.s)?
+            write_file(v.s, "$before$s")?
+            return integer(chars(s).len().to_i64())
+        }
+    }
+    fail error("AttributeError", "${v.k}.$name")
+}
+
+priv fn Machine.builtin(mut m: Machine, name: str, args: Vec<V>) -> V needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    let a = args.get_cloned(0) ?? V {}
+    let b = args.get_cloned(1) ?? V {}
+    let c = args.get_cloned(2) ?? V {}
+    if name.starts_with("struct.") { return m.structure(name,args)? }
+    if name.starts_with("numpy.") { return m.numpy(name,a,b,c)? }
+    match name {
+        "print" => {
+            let parts: Vec<str> = []
+            for x in args { parts.push(m.show(x,false,0)?) }
+            let s = std.text.join(parts, " ")
+            std.sys.Stdio.write_out("$s\n") catch { _ => { fail error("OSError", "stdout") } }
+            return V {}
+        },
+        "str" => { return string(if args.is_empty() { "" } else { m.show(a,false,0)? }) },
+        "repr" => { return string(m.show(a,true,0)?) },
+        "bool" => { return flag(m.truth(a)) },
+        "float" => {
+            if a.k != "str" { return real(a.floatval()?) }
+            let n = std.num.parse_f64(a.s.trim()) catch { _ => { fail error("ValueError", a.s) } }
+            return real(n)
+        },
+        "int" => {
+            if a.k == "float" { return integer(a.x.to_i64()) }
+            if a.k != "str" { return integer(a.index()?) }
+            let n = std.num.parse_i64(a.s.trim()) catch { _ => { fail error("ValueError", a.s) } }
+            return integer(n)
+        },
+        "len" => { return integer(m.length(a)?.to_i64()) },
+        "list" | "tuple" | "ndarray" | "bytes" => {
+            let items: Vec<V> = if args.is_empty() { [] } else { m.iterate(a)? }
+            return m.make(name, items)
+        },
+        "dict" => { return m.make("dict", []) },
+        "abs" => { return if a.k == "float" { real(a.x.abs()) } else { integer(a.index()?.abs()) } },
+        "range" => {
+            let start = if args.len() == 1 { 0i64 } else { a.index()? }
+            let stop = if args.len() == 1 { a.index()? } else { b.index()? }
+            let step = if args.len() < 3 { 1i64 } else { c.index()? }
+            if step == 0 { fail error("ValueError", "zero step") }
+            let items: Vec<V> = []
+            while (step > 0 && start < stop) || (step < 0 && start > stop) { items.push(integer(start)); start += step }
+            return m.make("list",items)
+        },
+        "enumerate" | "zip" => {
+            let items: Vec<V> = []
+            let xs = m.iterate(a)?
+            let ys: Vec<V> = if name == "zip" { m.iterate(b)? } else { [] }
+            let base = if name == "enumerate" && args.len() == 2 { b.index()? } else { 0i64 }
+            for i in 0..xs.len() {
+                if name == "zip" {
+                    if i >= ys.len() { break }
+                    items.push(m.make("tuple",[xs[i].clone(),ys[i].clone()]))
+                } else { items.push(m.make("tuple",[integer(base+i.to_i64()),xs[i].clone()])) }
+            }
+            return m.make("list",items)
+        },
+        "sum" | "min" | "max" | "any" | "all" => {
+            let xs = if args.len() > 1 && (name == "min" || name == "max") { args.clone() } else { m.iterate(a)? }
+            if name == "any" || name == "all" {
+                for item in xs { if m.truth(item) == (name == "any") { return flag(name == "any") } }
+                return flag(name == "all")
+            }
+            let best = if args.len() > 1 && name == "sum" { b.clone() } else { integer(0) }
+            if xs.is_empty() && name != "sum" { fail error("ValueError", "empty input") }
+            for i in 0..xs.len() {
+                if name == "sum" { best = m.binary(best,"+",xs[i])? }
+                else if i == 0 || m.binary(xs[i],if name == "min" { "<" } else { ">" },best)?.i == 1 { best = xs[i].clone() }
+            }
+            return best
+        },
+        "os.getcwd" => { return string(std.sys.Fs.resolve(".") ?? ".") },
+        "os.getenv" => {
+            if std.sys.Env.var(a.text()?) is .Some(s) { return string(s) }
+            return b
+        },
+        "os.path.join" | "pathlib.Path" => {
+            let p = if args.is_empty() { "." } else { a.text()? }
+            for i in 1..args.len() { p = std.path.join(p,args[i].text()?) }
+            return if name == "pathlib.Path" { path(p) } else { string(p) }
+        },
+        "os.path.dirname" => { return string(std.path.parent(a.text()?) ?? "") },
+        "os.path.basename" => { return string(std.path.file_name(a.text()?) ?? "") },
+        "os.path.abspath" => { let cwd = std.sys.Fs.resolve(".") ?? "."; return string(std.path.normalize(std.path.join(cwd,a.text()?))) },
+        "os.path.exists" => { return flag(std.sys.Fs.exists(a.text()?) ?? false) },
+        "os.path.isfile" | "os.path.isdir" => { return m.method(path(a.text()?), if name == "os.path.isfile" { "is_file" } else { "is_dir" }, [])? },
+        "os.listdir" => {
+            let dir = if args.is_empty() { "." } else { a.text()? }
+            let entries = std.sys.Fs.list(dir) catch { _ => { fail error("OSError",dir) } }
+            let items: Vec<V> = []
+            for entry in entries { items.push(string(entry.name)) }
+            return m.make("list",items)
+        },
+        "os.makedirs" => { return m.method(path(a.text()?),"mkdir",[])? },
+        "sys.exit" => { fail error("SystemExit", if args.is_empty() { "0" } else { m.show(a,false,0)? }) },
+        "open" => {
+            let p = a.text()?
+            let mode = if args.len() == 1 { "r" } else { b.text()? }
+            if mode != "r" && mode != "w" && mode != "a" && mode!="rb" && mode!="wb" && mode!="ab" { fail error("ValueError",mode) }
+            if mode == "r" { let _ = read_file(p)? }
+            else if mode=="rb" { if !(std.sys.Fs.exists(p) ?? false) { fail error("FileNotFoundError",p) } }
+            else if mode=="wb" || mode == "w" || !(std.sys.Fs.exists(p) ?? false) { write_file(p,"")? }
+            let file = m.make("file",[])
+            m.heap[file.id].mode = mode
+            file.s = p
+            return file
+        },
+        "json.load" | "json.loads" => {
+            let raw = if name == "json.load" { m.method(a,"read",[])? } else { a.clone() }
+            let s = ""
+            if raw.k=="bytes" {
+                let buf: Vec<u8> = []
+                for x in m.iterate(raw)? { buf.push(x.i.to_u8()) }
+                s = std.text.from_utf8(buf) catch { _ => { fail error("ValueError","invalid UTF-8") } }
+            } else { s = raw.text()? }
+            let j = std.json.Value.parse(s) catch { _ => { fail error("JSONDecodeError", "invalid JSON") } }
+            return m.from_json(j)?
+        },
+        "json.dump" | "json.dumps" => {
+            let s = m.json(a,0)?
+            if name == "json.dumps" { return string(s) }
+            let _ = m.method(b,"write",[string(s)])?
+            return V {}
+        },
+        "time.time" => { return real(std.time.wall_ns().to_f64() / 1000000000.0) },
+        "time.monotonic" | "time.perf_counter" => { return real(std.perf.now_ns().to_f64() / 1000000000.0) },
+        "time.sleep" => {
+            let seconds = a.floatval()?
+            if seconds < 0.0 { fail error("ValueError","negative duration") }
+            std.time.sleep(std.time.nanos((seconds * 1000000000.0).to_u64()))
+            return V {}
+        },
+        "random.seed" => { m.rng.state = a.index()?.abs().to_u64(); return V {} },
+        "random.random" => { return real(m.rng.unit()) },
+        "random.uniform" => { let lo = a.floatval()?; return real(lo+(b.floatval()?-lo)*m.rng.unit()) },
+        "random.choice" => {
+            let xs = m.iterate(a)?
+            if xs.is_empty() { fail error("IndexError","empty sequence") }
+            let i = m.rng.below(xs.len())
+            return xs[i].clone()
+        },
+        "random.randrange" | "random.randint" => {
+            let lo = if args.len() == 1 { 0i64 } else { a.index()? }
+            let hi = if args.len() == 1 { a.index()? } else { b.index()? }
+            if name == "random.randint" { hi += 1 }
+            if hi <= lo { fail error("ValueError","empty range") }
+            return integer(m.rng.range_i64(lo,hi))
+        },
+        "math.sqrt" => { let x = a.floatval()?; if x < 0.0 { fail error("ValueError","math domain") }; return real(x.sqrt()) },
+        "math.sin" => { return real(a.floatval()?.sin()) },
+        "math.cos" => { return real(a.floatval()?.cos()) },
+        "math.exp" => { return real(a.floatval()?.exp()) },
+        "math.floor" => { return integer(a.floatval()?.floor().to_i64()) },
+        "math.ceil" => { return integer(a.floatval()?.ceil().to_i64()) },
+        "math.hypot" => { return real(std.f64.hypot(a.floatval()?,b.floatval()?)) },
+        _ => { fail error("NotImplementedError", name) },
+    }
+}
+priv fn handles(kind: str, want: str) -> bool {
+    kind == want || want == "BaseException" || (want == "Exception" && kind != "SystemExit") ||
+    (want == "ValueError" && kind == "JSONDecodeError") ||
+    (want == "OSError" && kind == "FileNotFoundError") ||
+    (want == "LookupError" && (kind == "IndexError" || kind == "KeyError"))
+}
+
+priv fn Machine.json_options(m: Machine, v: V, indent: V, ascii_only: V) -> V fails { Fault } {
+    let raw = m.json(v,0)?
+    if indent.k == "NoneType" { return string(raw) }
+    let width = std.num.max(0,indent.index()?).to_u64()
+    let options = std.json.PrettyOptions { indent: width, escape_non_ascii: m.truth(ascii_only) }
+    let result = std.json.format_pretty_with(raw,options) catch { _ => { fail error("ValueError","formatting JSON") } }
+    string(result)
+}
+
+priv fn fixed_decimal(v: V,digits: u64) -> str fails { Fault } {
+    if digits>9 { fail error("ValueError","format precision") }
+    let scale=1u64
+    for _ in 0..digits { scale*=10 }
+    let x=v.floatval()?
+    let sign=if x<0.0 { "-" } else { "" }
+    let n=std.f64.round_ties_even((if x<0.0 { -x } else { x })*scale.to_f64()).to_u64()
+    let whole=n/scale
+    if digits==0 { return "$sign$whole" }
+    let rem=n%scale
+    let tail="$rem"
+    let pad=std.text.repeat("0",digits-tail.len())
+    "$sign$whole.$pad$tail"
+}

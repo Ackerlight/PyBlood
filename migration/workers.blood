@@ -1,0 +1,16 @@
+// Join is the sole publication point. New heap references belong to the
+// worker, so publish scalar values only.
+priv fn Machine.merge_worker(mut m: Machine,before: Machine,worker: Machine) fails { Fault } {
+    if !worker.problem.is_empty() { fail error("RuntimeError",worker.problem) }
+    for i in 0..before.heap.len() {
+        let old = before.heap[i].items.len()
+        let end = worker.heap[i].items.len()
+        if end > old {
+            for j in old..end {
+                let item = worker.heap[i].items[j]
+                if !item.num() && item.k!="str" && item.k!="NoneType" { fail error("TypeError","workers must append scalar outputs") }
+                m.heap[i].items.push(item.clone())
+            }
+        }
+    }
+}

@@ -1,0 +1,5 @@
+[
+  {"category": "testing", "minutes": 15},
+  {"category": "design", "minutes": 25},
+  {"category": "testing", "minutes": 30}
+]

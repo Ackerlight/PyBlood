@@ -1,0 +1,218 @@
+// Native operations for selected Python built-ins and standard modules.
+priv fn Machine.less(mut m: Machine,a: V,b: V) -> bool fails { Fault } {
+    if (a.k=="tuple" || a.k=="list") && a.k==b.k {
+        let x=m.iterate(a)?
+        let y=m.iterate(b)?
+        for i in 0..std.num.min(x.len(),y.len()) {
+            if !m.same(x[i],y[i],0) { return m.less(x[i],y[i])? }
+        }
+        return x.len()<y.len()
+    }
+    m.binary(a,"<",b)?.i!=0
+}
+// Stable bottom-up merge sort. Key expressions run once per element.
+priv fn Machine.ordered(mut m: Machine,source: V,keys: Vec<V>,reverse: bool,inplace: bool) -> V fails { Fault } {
+    let xs=m.iterate(source)?
+    let n=xs.len()
+    if n!=keys.len() || (inplace && source.k!="list") { fail error("TypeError","sort target") }
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let width=1u64
+    while width<n {
+        let next_order: Vec<u64> = []
+        let start=0u64
+        while start<n {
+            let middle=std.num.min(n,start+width)
+            let end=std.num.min(n,middle+width)
+            let i=start
+            let j=middle
+            while i<middle || j<end {
+                let right=i==middle
+                if i<middle && j<end {
+                    let x=keys[order[i]]
+                    let y=keys[order[j]]
+                    right=if reverse { m.less(x,y)? } else { m.less(y,x)? }
+                }
+                if right { next_order.push(order[j]); j+=1 }
+                else { next_order.push(order[i]); i+=1 }
+            }
+            start=end
+        }
+        order=next_order
+        width*=2
+    }
+    let result: Vec<V> = []
+    for idx in order { result.push(xs[idx].clone()) }
+    if inplace { m.heap[source.id].items=result; return V {} }
+    m.make("list",result)
+}
+priv fn Machine.duplicate(mut m: Machine,v: V,deep: bool,mut seen: Map<str,V>) -> V fails { Fault } {
+    if v.k!="dict" && v.k!="tuple" && v.k!="list" && v.k!="ndarray" {
+        if v.k.starts_with("object.") { fail error("TypeError","custom object copy") }
+        return v.clone()
+    }
+    let key="${v.id}"
+    if seen.lookup(key) is .Some(prev) { return prev }
+    let result=m.make(v.k,[])
+    result.s=v.s.clone()
+    seen.insert(key,result.clone())
+    let bag=m.heap[v.id].clone()
+    for x in bag.items {
+        let item=if deep { m.duplicate(x,true,mut seen)? } else { x.clone() }
+        m.heap[result.id].items.push(item)
+    }
+    m.heap[result.id].keys=bag.keys.clone()
+    result
+}
+priv fn Machine.raw_bytes(m: Machine,v: V) -> Vec<u8> fails { Fault } {
+    if v.k!="bytes" { fail error("TypeError","expected bytes") }
+    let buf: Vec<u8> = []
+    for x in m.heap[v.id].items { buf.push(x.i.to_u8()) }
+    buf
+}
+priv fn Machine.octets(mut m: Machine,buf: [u8]) -> V {
+    let items: Vec<V> = []
+    for byte in buf { items.push(integer(byte.to_i64())) }
+    m.make("bytes",items)
+}
+priv fn Machine.standard(mut m: Machine,name: str,args: Vec<V>) -> V needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let a=args.get_cloned(0) ?? V {}
+    let b=args.get_cloned(1) ?? V {}
+    match name {
+        "round" => {
+            if a.k=="int" && (b.k=="NoneType" || b.index()?>=0) { return a.clone() }
+            let x=a.floatval()?
+            if b.k=="NoneType" { return integer(std.f64.round_ties_even(x).to_i64()) }
+            let digits=b.index()?
+            if digits>15 || digits < -15 { fail error("ValueError","round precision outside supported range") }
+            let scale=std.f64.pow(10.0,digits.to_f64())
+            let value=std.f64.round_ties_even(x*scale)/scale
+            return if a.k=="int" { integer(value.to_i64()) } else { real(value) }
+        },
+        "math.radians" => { return real(a.floatval()? * (std.f64.PI/180.0)) },
+        "math.degrees" => { return real(a.floatval()? * (180.0/std.f64.PI)) },
+        "math.atan2" => { return real(std.f64.atan2(a.floatval()?,b.floatval()?)) },
+        "math.atan" => { return real(std.f64.atan(a.floatval()?)) },
+        "math.acos" | "math.asin" => {
+            let x=a.floatval()?
+            if x < -1.0 || x>1.0 { fail error("ValueError","math domain error") }
+            return real(if name=="math.acos" { std.f64.acos(x) } else { std.f64.asin(x) })
+        },
+        "math.tan" => { return real(std.f64.tan(a.floatval()?)) },
+        "math.tanh" => { return real(std.f64.tanh(a.floatval()?)) },
+        "math.fabs" => { let x=a.floatval()?; return real(if x<0.0 { -x } else { x }) },
+        "math.isfinite" => { return flag(std.f64.is_finite(a.floatval()?)) },
+        "math.pow" => { return real(std.f64.pow(a.floatval()?,b.floatval()?)) },
+        "math.log2" | "math.log10" | "math.log" => {
+            let x=a.floatval()?
+            if x<=0.0 { fail error("ValueError","math domain error") }
+            if name=="math.log2" { return real(std.f64.log2(x)) }
+            if name=="math.log10" { return real(std.f64.log10(x)) }
+            let base=if args.len()==1 { std.f64.E } else { b.floatval()? }
+            if base<=0.0 || base==1.0 { fail error("ValueError","invalid base") }
+            return real(std.f64.log2(x)/std.f64.log2(base))
+        },
+        "next" => {
+            let xs=m.iterate(a)?
+            if !xs.is_empty() { return xs[0].clone() }
+            if args.len()==2 { return b }
+            fail error("StopIteration","empty iterator")
+        },
+        "reversed" => {
+            let xs=m.iterate(a)?
+            let items: Vec<V> = []
+            for i in 0..xs.len() { items.push(xs[xs.len()-1-i].clone()) }
+            return m.make("list",items)
+        },
+        "copy.copy" | "copy.deepcopy" => {
+            let seen: Map<str,V> = Map.new()
+            return m.duplicate(a,name=="copy.deepcopy" || a.k=="ndarray",mut seen)?
+        },
+        "statistics.mean" | "statistics.fmean" | "statistics.median" => {
+            let items=m.iterate(a)?
+            if items.is_empty() { fail error("ValueError","empty sample") }
+            if name=="statistics.median" {
+                let result=m.ordered(a,items,false,false)?
+                let mid=items.len()/2
+                let x=m.heap[result.id].items[mid].clone()
+                if items.len()%2==1 { return x }
+                return real((x.floatval()?+m.heap[result.id].items[mid-1].floatval()?)/2.0)
+            }
+            let total=0.0
+            for x in items { total+=x.floatval()? }
+            return real(total/items.len().to_f64())
+        },
+        "itertools.chain" | "itertools.chain.from_iterable" => {
+            let groups=if name=="itertools.chain" { args.clone() } else { m.iterate(a)? }
+            let items: Vec<V> = []
+            for group in groups { for x in m.iterate(group)? { items.push(x.clone()) } }
+            return m.make("list",items)
+        },
+        "collections.Counter" => {
+            let counts=m.make("dict",[])
+            if args.is_empty() { return counts }
+            for x in m.iterate(a)? {
+                let i=m.find(counts,x)
+                let prev=if i<m.heap[counts.id].items.len() { m.heap[counts.id].items[i].i } else { 0 }
+                let count=if a.k=="dict" { m.get(a,x)? } else { integer(prev+1) }
+                m.put(counts,x,count)?
+            }
+            m.heap[counts.id].mode="Counter"
+            return counts
+        },
+        "base64.b64encode" => { return m.octets(std.bytes.of_str(std.enc.base64_str(m.raw_bytes(a)?,.Standard))) },
+        "base64.b64decode" => {
+            let raw=if a.k=="str" { std.bytes.of_str(a.s) } else { m.raw_bytes(a)? }
+            let decoded=std.enc.base64_decode_vec(raw,.Standard) catch { _ => { fail error("ValueError","invalid base64") } }
+            return m.octets(decoded)
+        },
+        "hashlib.sha256" => {
+            let buf: Vec<u8> = if args.is_empty() { [] } else { m.raw_bytes(a)? }
+            let h=m.octets(buf)
+            h.k="sha256"
+            return h
+        },
+        "tempfile.gettempdir" => { return string(std.sys.temp_dir()) },
+        "shutil.copyfile" => {
+            let data=std.sys.Fs.read_regular_bounded(a.text()?,67108864) catch { _ => { fail error("OSError","copyfile source") } }
+            std.sys.Fs.write_atomic(b.text()?,data.view_of()) catch { _ => { fail error("OSError","copyfile destination") } }
+            return b
+        },
+        _ => { fail error("TypeError",name) },
+    }
+}
+
+priv fn Machine.cache(mut m: Machine,label: str) -> V {
+    let token="cache.$label"
+    if m.globals.lookup(token) is .Some(existing) { return existing }
+    let cache=m.make("dict",[])
+    m.globals.insert(token,cache.clone())
+    cache
+}
+priv fn Machine.cache_key(m: Machine,args: Vec<V>) -> V fails { Fault } {
+    let parts: Vec<str> = []
+    for arg in args {
+        if arg.k=="dict" || arg.k=="list" || arg.k=="ndarray" { fail error("TypeError","unhashable cache argument") }
+        let value=m.json(arg,0)?
+        parts.push("${arg.k}:$value")
+    }
+    string(std.text.join(parts,","))
+}
+priv fn Machine.cached(mut m: Machine,cache: V,token: V) -> Option<V> {
+    let i=m.find(cache,token)
+    if i==m.heap[cache.id].keys.len() { return .None }
+    let key=m.heap[cache.id].keys.remove(i) catch { _ => { return .None } }
+    let item=m.heap[cache.id].items.remove(i) catch { _ => { return .None } }
+    m.heap[cache.id].keys.push(key)
+    m.heap[cache.id].items.push(item.clone())
+    .Some(item)
+}
+priv fn Machine.remember(mut m: Machine,cache: V,token: V,value: V,limit: i64) {
+    if limit==0 { return }
+    if limit>0 && m.heap[cache.id].keys.len()>=limit.to_u64() {
+        let _=(try m.heap[cache.id].keys.remove(0)).ok()
+        let _=(try m.heap[cache.id].items.remove(0)).ok()
+    }
+    m.heap[cache.id].keys.push(token.clone())
+    m.heap[cache.id].items.push(value.clone())
+}

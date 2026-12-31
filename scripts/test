@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run from a clean checkout with Blood, Python and the documented dependencies.
+set -eu
+cd "$(dirname "$0")/.."
+export PYTHON=${PYTHON:-python3}
+export NUMPY_PYTHON=${NUMPY_PYTHON:-"$PYTHON"}
+"$NUMPY_PYTHON" -c 'import numpy, cv2; print("NumPy",numpy.__version__,"OpenCV",cv2.__version__)'
+blood --version
+mkdir -p bin
+blood check
+blood lint
+blood test --release
+blood build cli.main --release -o bin/pyblood
+tests/native.sh
+tests/migration/check.sh
+tests/integration/check.sh
+tests/examples.sh

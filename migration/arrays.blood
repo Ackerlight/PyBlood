@@ -1,0 +1,137 @@
+// Rectangular, heap-backed tensors. Shape follows the first child after
+// validation. Scalars broadcast along missing axes and singleton axes.
+priv fn Machine.shape(m: Machine, v: V) -> Vec<V> {
+    let dims: Vec<V> = []
+    let x = v.clone()
+    while x.k == "ndarray" {
+        let n = m.heap[x.id].items.len()
+        dims.push(integer(n.to_i64()))
+        if n == 0 { break }
+        x = m.heap[x.id].items[0].clone()
+    }
+    dims
+}
+priv fn cast_number(v: V, dtype: str) -> V fails { Fault } {
+    let x = v.floatval()?
+    match dtype {
+        "" => v.clone(),
+        "float32" => real(x.to_f32().to_f64()),
+        "float64" => real(x),
+        "int64" => if v.k == "int" { v.clone() } else { integer(x.to_i64()) },
+        "int32" => integer(x.to_i64().to_i32().to_i64()),
+        "uint8" => integer(((x.to_i64()%256)+256)%256),
+        _ => { fail error("TypeError","unsupported dtype $dtype") },
+    }
+}
+priv fn Machine.tensor(mut m: Machine,v: V,op: str) -> V fails { Fault } {
+    if v.num() {
+        let x = v.floatval()?
+        match op {
+            "numpy.abs" => { if x < 0.0 { return m.binary(integer(0),"-",v)? }; return v.clone() },
+            "numpy.sqrt" => { return real(std.f64.sqrt(x)) },
+            "numpy.sin" => { return real(std.f64.sin(x)) },
+            "numpy.cos" => { return real(std.f64.cos(x)) },
+            "tolist" => { return v.clone() },
+            _ => { return cast_number(v,op)? },
+        }
+    }
+    if v.k != "list" && v.k != "tuple" && v.k != "ndarray" { fail error("TypeError","expected numeric array") }
+    let out: Vec<V> = []
+    for item in m.iterate(v)? {
+        let child = m.tensor(item,op)?
+        if op != "tolist" && !out.is_empty() {
+            let d = m.shape(child)
+            let e = m.shape(out[0])
+            if d.len()!=e.len() { fail error("ValueError","ragged array") }
+            for i in 0..d.len() { if d[i].i != e[i].i { fail error("ValueError","ragged array") } }
+        }
+        out.push(child)
+    }
+    let result = m.make(if op == "tolist" { "list" } else { "ndarray" },out)
+    if !op.starts_with("numpy.") { result.s = op.clone() }
+    result
+}
+priv fn Machine.elementwise(mut m: Machine,a: V,op: str,b: V) -> V fails { Fault } {
+    if a.k == "list" || a.k == "tuple" { let t = m.tensor(a,"")?; return m.elementwise(t,op,b)? }
+    if b.k == "list" || b.k == "tuple" { let t = m.tensor(b,"")?; return m.elementwise(a,op,t)? }
+    let x = m.shape(a).len()
+    let y = m.shape(b).len()
+    if x == 0 && y == 0 {
+        if op == "numpy.minimum" || op == "numpy.maximum" {
+            return if (a.floatval()? < b.floatval()?) == (op == "numpy.minimum") { a.clone() } else { b.clone() }
+        }
+        return m.binary(a,op,b)?
+    }
+    let left = if x >= y { m.length(a)? } else { 1 }
+    let right = if y >= x { m.length(b)? } else { 1 }
+    if left!=right && left!=1 && right!=1 { fail error("ValueError","incompatible shapes") }
+    let n = if left == 1 { right } else { left }
+    let out: Vec<V> = []
+    for i in 0..n {
+        let u = if x >= y { m.heap[a.id].items[i%left].clone() } else { a.clone() }
+        let v = if y >= x { m.heap[b.id].items[i%right].clone() } else { b.clone() }
+        out.push(m.elementwise(u,op,v)?)
+    }
+    m.make("ndarray",out)
+}
+priv fn Machine.flatten(m: Machine,v: V,mut out: Vec<V>) fails { Fault } {
+    if v.num() { out.push(v.clone()); return }
+    for child in m.iterate(v)? { m.flatten(child,mut out)? }
+}
+priv fn Machine.reduce_array(mut m: Machine,v: V,op: str) -> V fails { Fault } {
+    let flat: Vec<V> = []
+    m.flatten(v,mut flat)?
+    let value = integer(0)
+    if op == "min" || op == "max" {
+        if flat.is_empty() { fail error("ValueError","empty array") }
+        value = flat[0].clone()
+    }
+    for x in flat {
+        if op == "min" || op == "max" {
+            if (x.floatval()? < value.floatval()?) == (op == "min") { value = x.clone() }
+        } else if op == "linalg.norm" {
+            let f = x.floatval()?
+            value = real(value.floatval()?+f*f)
+        } else { value = m.binary(value,"+",x)? }
+    }
+    if op == "mean" { return m.binary(value,"/",integer(flat.len().to_i64()))? }
+    if op == "linalg.norm" { return real(std.f64.sqrt(value.floatval()?)) }
+    value
+}
+priv fn Machine.filled(mut m: Machine,dims: Vec<V>,at: u64,item: V) -> V fails { Fault } {
+    if at == dims.len() { return item.clone() }
+    let n = dims[at].index()?
+    if n < 0 || (n==0 && at+1<dims.len()) { fail error("ValueError","unsupported shape") }
+    let out: Vec<V> = []
+    for _ in 0..n.to_u64() { out.push(m.filled(dims,at+1,item)?) }
+    m.make("ndarray",out)
+}
+priv fn Machine.numpy(mut m: Machine,name: str,a: V,b: V,c: V) -> V fails { Fault } {
+    match name {
+        "numpy.zeros" | "numpy.ones" => {
+            let dims: Vec<V> = if a.num() { [a.clone()] } else { m.iterate(a)? }
+            if dims.len()>64 { fail error("ValueError","too many array dimensions") }
+            let remaining = 8388608u64
+            let width = 1u64
+            for dim in dims {
+                let n = dim.index()?
+                if n<0 || (width>0 && n.to_u64()>remaining/width) {
+                    fail error("ValueError","invalid or excessive array shape")
+                }
+                width *= n.to_u64()
+                remaining -= width
+            }
+            let item = cast_number(integer(if name=="numpy.ones" { 1 } else { 0 }),if b.s.is_empty() { "float64" } else { b.s.clone() })?
+            m.filled(dims,0,item)?
+        },
+        "numpy.asarray" | "numpy.array" => m.tensor(a,b.s)?,
+        "numpy.maximum" | "numpy.minimum" => m.elementwise(a,name,b)?,
+        "numpy.clip" => {
+            let lo = m.elementwise(a,"numpy.maximum",b)?
+            m.elementwise(lo,"numpy.minimum",c)?
+        },
+        "numpy.sin" | "numpy.cos" | "numpy.sqrt" | "numpy.abs" => m.tensor(a,name)?,
+        "numpy.sum" | "numpy.mean" | "numpy.min" | "numpy.max" | "numpy.linalg.norm" => m.reduce_array(a,name[6..name.len()].clone())?,
+        _ => m.tensor(a,name[6..name.len()].clone())?,
+    }
+}

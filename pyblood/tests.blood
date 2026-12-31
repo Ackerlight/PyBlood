@@ -1,0 +1,92 @@
+namespace pyblood
+
+test "compiled event reuses code with different globals" {
+    let p = compile("if hp > 0:\n    game.hit('hero', hp * 2 + 1)\nelse:\n    game.end()")?
+    let vars: Map<str, Value> = Map.new()
+    vars.insert("hp", .Number { n: 3 })
+    let a = p.run(vars, 100)?
+    assert a.commands.len() == 1
+    assert a.commands[0].name == "game.hit"
+    assert a.commands[0].args[1].display() == "7"
+    let more: Map<str, Value> = Map.new()
+    more.insert("hp", .Number { n: 0 })
+    let b = p.run(more, 100)?
+    assert b.commands[0].name == "game.end"
+}
+
+test "nested loop and branch with Python modulo" {
+    let p = compile("x = -3\nwhile x < 1:\n    if x % 2 == 1:\n        print(x)\n    x += 1")?
+    let a = p.run(Map.new(), 200)?
+    assert a.commands.len() == 2
+    assert a.commands[0].args[0].display() == "-3"
+    assert a.commands[1].args[0].display() == "-1"
+}
+
+test "literal escapes comments and truth" {
+    let p = compile("print('hé#' + 'llo', not None, 1 == True, '\\n') # note\r\n")?
+    let a = p.run(Map.new(), 100)?
+    assert a.commands[0].args[0].display() == "hé#llo"
+    assert a.commands[0].args[1].truth()
+    assert a.commands[0].args[2].truth()
+    assert a.commands[0].args[3].display() == "\n"
+}
+
+test "unsupported syntax fails even in dead code" {
+    for s in ["if False:\n    import os", "a = 1 / 2", "if True:", "x = f()", "print(1 < 2 < 3)", "  pass", "a = 1\nelse:\n    pass"] {
+        assert (try compile(s)).is_err()
+    }
+}
+
+test "runtime errors and budget" {
+    for s in ["while True:\n    pass", "print(x)", "x = 1 % 0", "x = 9223372036854775807 + 1", "x = 1 + 'x'"] {
+        let p = compile(s)?
+        assert (try p.run(Map.new(), 50)).is_err()
+    }
+}
+
+test "native compilation checks defined variables across branches" {
+    for s in ["if True:\n    a = 1\nprint(a)", "while False:\n    a = 2\nprint(a)", "a = 1\na = 'bad'", "game.hit(4)", "print(missing)"] {
+        let p = compile(s)?
+        assert (try p.transpile("", [])).is_err()
+    }
+    let p = compile("if True:\n    a = 3\nelse:\n    a = 5\nprint(a)")?
+    assert p.transpile("", [])?.contains("std.text.show(v_a)")
+}
+
+test "native modules use typed inputs and direct calls" {
+    let script = compile("game.add_score(points * 2)")?
+    let code = script.transpile("demo.tick", ["points"])?
+    assert code.contains("arg_points: i64")
+    assert code.contains("host.py_game_d_add__score((v_points * 2i64))")
+    assert (try script.transpile("bad;name.tick", ["points"])).is_err()
+    assert (try script.transpile("demo.tick", ["points", "points"])).is_err()
+}
+
+test "native text literals escape Blood interpolation" {
+    let script = compile("print('$$name')")?
+    assert script.transpile("", [])?.contains("\"$$$$name\"")
+}
+
+test "native extended rejects ambiguous containers and unsupported calls" {
+    provide { std.sys.MemFs } {
+        for source in ["v = [1, 'x']", "x = {1: 2, 3: 'bad'}", "x = [1, 2]\nprint(x['a'])", "import math\nprint(math.fake(2))", "def f(a):\n    return a\nprint(f(1, 2))"] {
+            assert (try translate(source, "test.py", "", [])).is_err()
+        }
+    }
+}
+
+test "native function specialization uses call argument types" {
+    provide { std.sys.MemFs } {
+        let code = translate("def twice(x):\n    return x * 2\nprint(twice(4), twice(0.25))", "test.py", "", [])?
+        assert code.contains("arg_x: i64")
+        assert code.contains("arg_x: f64")
+    }
+}
+
+test "native host receives direct method calls from functions" {
+    provide { std.sys.MemFs } {
+        let code = translate("def apply(x):\n    game.hit('mage', x / 2)\napply(level)", "test.py", "demo.run", ["level"])?
+        assert code.contains("host.py_game_d_hit(")
+        assert code.contains("pub fn py_run(mut host: Host, arg_level: i64)")
+    }
+}

@@ -1,0 +1,403 @@
+// Native image kernels use row-major scalar storage internally. The public
+// Python-compatible shape is [height, width] or [height, width, channels].
+priv struct Image {
+    h: u64, w: u64, c: u64, depth: i64, pixels: Vec<f64> = []
+}
+priv fn Machine.image(m: Machine,src: V) -> Image fails { Fault } {
+    let dims=m.shape(src)
+    if dims.len()!=2 && dims.len()!=3 { fail error("ValueError","expected HxW or HxWxC ndarray") }
+    let h=dims[0].i.to_u64()
+    let w=dims[1].i.to_u64()
+    let c=if dims.len()==3 { dims[2].i.to_u64() } else { 1u64 }
+    if w==0 || h==0 || c==0 || c>512 { fail error("ValueError","unsupported image shape") }
+    let depth=if src.s=="uint8" { 0i64 } else if src.s=="float64" { 6i64 } else { 5i64 }
+    let out=Image { h,w,c,depth }
+    for row in m.heap[src.id].items {
+        if row.k!="ndarray" || m.heap[row.id].items.len()!=w { fail error("ValueError","ragged image") }
+        for pixel in m.heap[row.id].items {
+            if dims.len()==2 { out.pixels.push(pixel.floatval()?) }
+            else {
+                if pixel.k!="ndarray" || m.heap[pixel.id].items.len()!=c { fail error("ValueError","ragged pixel") }
+                for v in m.heap[pixel.id].items { out.pixels.push(v.floatval()?) }
+            }
+        }
+    }
+    out
+}
+priv fn image_value(x: f64, depth: i64) -> V {
+    if depth==0 { return integer(std.f64.round_ties_even(std.f64.max(0.0,std.f64.min(x,255.0))).to_i64()) }
+    if depth==5 { return real(x.to_f32().to_f64()) }
+    real(x)
+}
+priv fn Machine.to_array(mut m: Machine,src: Image) -> V fails { Fault } {
+    let rows: Vec<V> = []
+    let dtype=if src.depth==0 { "uint8" } else if src.depth==5 { "float32" } else { "float64" }
+    let i=0u64
+    for _ in 0..src.h {
+        let row: Vec<V> = []
+        for _ in 0..src.w {
+            if src.c==1 { row.push(image_value(src.pixels[i],src.depth)); i+=1 }
+            else {
+                let pixel: Vec<V> = []
+                for _ in 0..src.c { pixel.push(image_value(src.pixels[i],src.depth)); i+=1 }
+                let cell=m.make("ndarray",pixel)
+                cell.s=dtype.clone()
+                row.push(cell)
+            }
+        }
+        let line=m.make("ndarray",row)
+        line.s=dtype.clone()
+        rows.push(line)
+    }
+    let out=m.make("ndarray",rows)
+    out.s=dtype.clone()
+    out
+}
+priv fn Machine.channel_mean(mut m: Machine,v: V,axis: V) -> V fails { Fault } {
+    let index=axis.index()?
+    if (index!=2 && index != -1) || m.shape(v).len()!=3 { fail error("ValueError","mean supports image channel axis only") }
+    let src=m.image(v)?
+    let dest=Image { h:src.h,w:src.w,c:1,depth:if v.s=="float32" { 5 } else { 6 } }
+    for i in 0..src.h*src.w {
+        let total=0.0
+        for k in 0..src.c { total+=src.pixels[i*src.c+k] }
+        dest.pixels.push(total/src.c.to_f64())
+    }
+    m.to_array(dest)?
+}
+priv fn Machine.histogram(mut m: Machine,a: V,b: V,c: V) -> V fails { Fault } {
+    let bins=b.index()?
+    let limits=m.unpack(c,2)?
+    let lo=limits[0].floatval()?
+    let hi=limits[1].floatval()?
+    if hi<=lo || bins<1 || bins>1000000 { fail error("ValueError","invalid histogram range or bin count") }
+    let values: Vec<V> = []
+    m.flatten(a,mut values)?
+    let counts: Vec<V> = []
+    let edges: Vec<V> = []
+    for i in 0..bins.to_u64() {
+        counts.push(integer(0))
+        edges.push(real(lo+(hi-lo)*i.to_f64()/bins.to_f64()))
+    }
+    edges.push(real(hi))
+    for v in values {
+        let x=v.floatval()?
+        if x>=lo && x<=hi {
+            let i=std.num.min(bins.to_u64()-1,((x-lo)/(hi-lo)*bins.to_f64()).to_u64())
+            counts[i].i+=1
+        }
+    }
+    let n=m.make("ndarray",counts)
+    let e=m.make("ndarray",edges)
+    m.make("tuple",[n,e])
+}
+priv fn Image.color(src: Image, code: i64) -> Image fails { Fault } {
+    let gray=code==6 || code==7 || code==10 || code==11
+    if code==8 {
+        if src.c!=1 { fail error("ValueError","expected grayscale input") }
+    } else if (!gray && code!=4 && code!=1 && code!=3) || (src.c!=3 && src.c!=4) {
+        fail error("ValueError","unsupported color conversion")
+    }
+    let out=Image { h:src.h,w:src.w,c:if gray { 1 } else { 3 },depth:src.depth }
+    for i in 0..src.h*src.w {
+        let at=i*src.c
+        if code==8 { for _ in 0..3 { out.pixels.push(src.pixels[at]) }; continue }
+        let a=src.pixels[at]
+        let b=src.pixels[at+1]
+        let c=src.pixels[at+2]
+        if gray {
+            let r=if code==7 || code==11 { a } else { c }
+            let bl=if code==7 || code==11 { c } else { a }
+            if src.depth==0 { out.pixels.push(((r*9798.0+b*19235.0+bl*3735.0+16384.0)/32768.0).floor()) }
+            else { out.pixels.push(0.299*r+0.587*b+0.114*bl) }
+        } else {
+            out.pixels.push(if code==1 { a } else { c })
+            out.pixels.push(b)
+            out.pixels.push(if code==1 { c } else { a })
+        }
+    }
+    out
+}
+priv fn border_index(index: i64,size: u64,mode: i64) -> u64 {
+    if size==1 { return 0 }
+    let n=size.to_i64()
+    if mode==1 { return if index<0 { 0 } else if index>=n { size-1 } else { index.to_u64() } }
+    let period=if mode==2 { 2*n } else { 2*(n-1) }
+    let t=((index%period)+period)%period
+    if t<n { t.to_u64() } else { (period-t-if mode==2 { 1 } else { 0 }).to_u64() }
+}
+priv fn Image.sample(src: Image,x: i64,y: i64,k: u64,border: i64) -> f64 {
+    src.pixels[(border_index(y,src.h,border)*src.w+border_index(x,src.w,border))*src.c+k]
+}
+priv struct Tap { index: u64,weight: f64 }
+priv fn cubic_weight(x: f64) -> f64 {
+    let d=std.f64.abs(x)
+    if d<=1.0 { return ((1.25*d-2.25)*d)*d+1.0 }
+    if d<2.0 { return ((-0.75*d+3.75)*d-6.0)*d+3.0 }
+    0.0
+}
+priv fn image_weights(n: u64,dst: u64,scale: f64,kind: i64) -> Vec<Vec<Tap>> {
+    let table: Vec<Vec<Tap>> = []
+    for i in 0..dst {
+        let taps: Vec<Tap> = []
+        let start=i.to_f64()*scale
+        if kind==0 { taps.push(Tap { index:std.num.min(start.to_u64(),n-1),weight:1.0 }) }
+        else if kind==3 {
+            let end=start+scale
+            for j in start.to_u64()..end.ceil().to_u64() {
+                let weight=(std.f64.min(end,j.to_f64()+1.0)-std.f64.max(start,j.to_f64()))/scale
+                taps.push(Tap { index:std.num.min(j,n-1),weight })
+            }
+        } else {
+            let pos=start+scale*0.5-0.5
+            let center=pos.floor().to_i64()
+            let width=if kind==2 { 4i64 } else { 2i64 }
+            for j in 0..width.to_u64() {
+                let pixel=center+j.to_i64()+1-width/2
+                let distance=pos-pixel.to_f64()
+                let weight=if kind==2 { cubic_weight(distance) } else { 1.0-std.f64.abs(distance) }
+                taps.push(Tap { index:border_index(pixel,n,1),weight })
+            }
+        }
+        table.push(taps)
+    }
+    table
+}
+priv fn Machine.resize_image(m: Machine,src: Image,args: Vec<V>) -> Image fails { Fault } {
+    let kind=(args.get_cloned(5) ?? integer(1)).index()?
+    if kind<0 || kind>3 { fail error("ValueError","unsupported interpolation mode") }
+    let w=0i64
+    let h=0i64
+    let sx=0.0
+    let sy=0.0
+    if args[1].k!="NoneType" {
+        let dims=m.unpack(args[1],2)?
+        w=dims[0].index()?
+        h=dims[1].index()?
+    }
+    if w<=0 || h<=0 {
+        let fx=(args.get_cloned(3) ?? integer(0)).floatval()?
+        let fy=(args.get_cloned(4) ?? integer(0)).floatval()?
+        if fx<=0.0 || fy<=0.0 { fail error("ValueError","expected positive resize factors") }
+        w=std.f64.round_ties_even(fx*src.w.to_f64()).to_i64()
+        h=std.f64.round_ties_even(fy*src.h.to_f64()).to_i64()
+        sx=1.0/fx
+        sy=1.0/fy
+    } else { sx=src.w.to_f64()/w.to_f64(); sy=src.h.to_f64()/h.to_f64() }
+    if w<1 || h<1 { fail error("ValueError","invalid destination size") }
+    if w.to_u64()>8388608u64/src.c/h.to_u64() {
+        fail error("ValueError","resize exceeds image limit")
+    }
+    let xs=image_weights(src.w,w.to_u64(),sx,kind)
+    let ys=image_weights(src.h,h.to_u64(),sy,kind)
+    let dst=Image { h:h.to_u64(),w:w.to_u64(),c:src.c,depth:src.depth }
+    for y in 0..dst.h {
+        for x in 0..dst.w {
+            for k in 0..src.c {
+                let sum=0.0
+                for ty in ys[y] {
+                    for tx in xs[x] { sum+=src.pixels[(ty.index*src.w+tx.index)*src.c+k]*tx.weight*ty.weight }
+                }
+                dst.pixels.push(sum)
+            }
+        }
+    }
+    dst
+}
+priv fn gaussian_weights(size: i64,sigma: f64,depth: i64,box: bool) -> Vec<f64> fails { Fault } {
+    let n=size
+    if n==0 && sigma>0.0 {
+        n=std.f64.round_ties_even(sigma*if depth==0 { 6.0 } else { 8.0 }).to_i64()+1
+        if n%2==0 { n+=1 }
+    }
+    if n<=0 || n>4095 || (!box && n%2==0) { fail error("ValueError","invalid blur kernel") }
+    let weights: Vec<f64> = []
+    if !box && sigma<=0.0 {
+        if n==3 { return [0.25,0.5,0.25] }
+        if n==5 { return [0.0625,0.25,0.375,0.25,0.0625] }
+        if n==7 { return [0.03125,0.109375,0.21875,0.28125,0.21875,0.109375,0.03125] }
+        if n==9 { return [0.015625,0.05078125,0.1171875,0.19921875,0.234375,0.19921875,0.1171875,0.05078125,0.015625] }
+    }
+    let s=if sigma<=0.0 { n.to_f64()*0.15+0.35 } else { sigma }
+    let total=0.0
+    for i in 0..n.to_u64() {
+        let x=(i.to_i64()-n/2).to_f64()/s
+        let weight=if box { 1.0 } else { std.f64.exp(-x*x*0.5) }
+        total+=weight
+        weights.push(weight)
+    }
+    for i in 0..weights.len() { weights[i]/=total }
+    weights
+}
+priv fn Image.filter_pass(src: Image,weights: Vec<f64>,horizontal: bool,border: i64) -> Image {
+    let out=Image { h:src.h,w:src.w,c:src.c,depth:src.depth }
+    for y in 0..src.h {
+        for x in 0..src.w {
+            for k in 0..src.c {
+                let value=0.0
+                for i in 0..weights.len() {
+                    let delta=i.to_i64()-weights.len().to_i64()/2
+                    let dx=if horizontal { delta } else { 0 }
+                    let dy=if horizontal { 0 } else { delta }
+                    value+=weights[i]*src.sample(x.to_i64()+dx,y.to_i64()+dy,k,border)
+                }
+                out.pixels.push(value)
+            }
+        }
+    }
+    out
+}
+priv fn Image.derivative(src: Image,depth: i64,dx: i64,dy: i64) -> Image fails { Fault } {
+    let actual=if depth == -1 { src.depth } else { depth }
+    if actual!=0 && actual!=5 && actual!=6 { fail error("ValueError","unsupported derivative depth") }
+    let out=Image { h:src.h,w:src.w,c:src.c,depth:actual }
+    if dx == -1 && dy == -1 {
+        for y in 0..src.h {
+            let j=y.to_i64()
+            for x in 0..src.w {
+                let i=x.to_i64()
+                for k in 0..src.c {
+                    let lap=src.sample(i-1,j,k,4)+src.sample(i+1,j,k,4)+src.sample(i,j-1,k,4)+src.sample(i,j+1,k,4)-4.0*src.sample(i,j,k,4)
+                    out.pixels.push(lap)
+                }
+            }
+        }
+        return out
+    }
+    if dx<0 || dy<0 || dx>2 || dy>2 || dx+dy==0 { fail error("ValueError","unsupported Sobel order") }
+    let coefficients: Vec<Vec<f64>> = [[1.0,2.0,1.0],[-1.0,0.0,1.0],[1.0,-2.0,1.0]]
+    let temp=src.filter_pass(coefficients[dx.to_u64()],true,4)
+    out=temp.filter_pass(coefficients[dy.to_u64()],false,4)
+    out.depth=actual
+    out
+}
+priv fn Machine.morph_kernel(m: Machine,kind: i64,size: V) -> Image fails { Fault } {
+    let dims=m.unpack(size,2)?
+    let w=dims[0].index()?
+    let h=dims[1].index()?
+    if w<=0 || h<=0 || (kind!=0 && kind!=2) { fail error("ValueError","expected rectangle or ellipse") }
+    let out=Image { h:h.to_u64(),w:w.to_u64(),c:1,depth:0 }
+    for y in 0..out.h {
+        let dy=(y.to_i64()-h/2).to_f64()
+        let r=(h/2).to_f64()
+        let dx=if r==0.0 { 0.0 } else { std.f64.round_ties_even((w/2).to_f64()*std.f64.sqrt(1.0-dy*dy/(r*r))) }
+        for x in 0..out.w {
+            out.pixels.push(if kind==0 || std.f64.abs((x.to_i64()-w/2).to_f64())<=dx { 1.0 } else { 0.0 })
+        }
+    }
+    out
+}
+priv fn Image.extreme(src: Image,kernel: Image,dilate: bool) -> Image fails { Fault } {
+    if kernel.c!=1 { fail error("ValueError","expected single-channel kernel") }
+    let out=Image { h:src.h,w:src.w,c:src.c,depth:src.depth }
+    for y in 0..src.h {
+        for x in 0..src.w {
+            for k in 0..src.c {
+                let seen=false
+                let best=0.0
+                for j in 0..kernel.h {
+                    let sy=y.to_i64()+j.to_i64()-kernel.h.to_i64()/2
+                    if sy<0 || sy>=src.h.to_i64() { continue }
+                    for i in 0..kernel.w {
+                        let sx=x.to_i64()+i.to_i64()-kernel.w.to_i64()/2
+                        if sx<0 || sx>=src.w.to_i64() || kernel.pixels[j*kernel.w+i]==0.0 { continue }
+                        let v=src.pixels[(sy.to_u64()*src.w+sx.to_u64())*src.c+k]
+                        if !seen || ((v>best)==dilate) { best=v; seen=true }
+                    }
+                }
+                if !seen { fail error("ValueError","empty neighborhood") }
+                out.pixels.push(best)
+            }
+        }
+    }
+    out
+}
+priv fn Image.combine(a: Image,b: Image,op: str,alpha: f64,beta: f64,gamma: f64) -> Image fails { Fault } {
+    if a.h!=b.h || a.w!=b.w || a.c!=b.c { fail error("ValueError","image shape mismatch") }
+    let result=Image { h:a.h,w:a.w,c:a.c,depth:a.depth }
+    for i in 0..a.pixels.len() {
+        let x=a.pixels[i]
+        let y=b.pixels[i]
+        let value=match op {
+            "cv2.add" => x+y, "cv2.subtract" => x-y, "cv2.absdiff" => std.f64.abs(x-y),
+            "cv2.multiply" => x*y, "cv2.min" => std.f64.min(x,y), "cv2.max" => std.f64.max(x,y),
+            "cv2.addWeighted" => x*alpha+y*beta+gamma,
+            _ => { fail error("ValueError","unsupported image operation") },
+        }
+        result.pixels.push(value)
+    }
+    result
+}
+priv fn Image.morph(src: Image,op: i64,kernel: Image) -> Image fails { Fault } {
+    if op<0 || op>6 { fail error("ValueError","invalid morphology operation") }
+    if op==0 || op==1 { return src.extreme(kernel,op==1)? }
+    if op==4 {
+        let high=src.extreme(kernel,true)?
+        let low=src.extreme(kernel,false)?
+        return high.combine(low,"cv2.subtract",0.0,0.0,0.0)?
+    }
+    let close=op==3 || op==6
+    let first=src.extreme(kernel,close)?
+    let second=first.extreme(kernel,!close)?
+    if op==5 { return src.combine(second,"cv2.subtract",0.0,0.0,0.0)? }
+    if op==6 { return second.combine(src,"cv2.subtract",0.0,0.0,0.0)? }
+    second
+}
+priv fn Machine.vision(mut m: Machine,name: str,args: Vec<V>) -> V needs { std.sys.Fs } fails { Fault } {
+    let a=args[0]
+    let b=args[1]
+    if name=="numpy.histogram" { return m.histogram(a,b,args[2])? }
+    if name=="cv2.getStructuringElement" { let kernel=m.morph_kernel(a.index()?,b)?; return m.to_array(kernel)? }
+    let src=m.image(a)?
+    let dst=Image { h:src.h,w:src.w,c:src.c,depth:src.depth }
+    match name {
+        "cv2.cvtColor" => { dst=src.color(b.index()?)? },
+        "cv2.resize" => {
+            if args.len()>=3 && args[2].k!="NoneType" { fail error("ValueError","preallocated dst unsupported") }
+            dst=m.resize_image(src,args)?
+        },
+        "cv2.blur" | "cv2.GaussianBlur" => {
+            if args.len()>=4 && args[3].k!="NoneType" { fail error("ValueError","preallocated dst unsupported") }
+            let box=name=="cv2.blur"
+            let dims=m.unpack(b,2)?
+            let sx=(args.get_cloned(2) ?? integer(0)).floatval()?
+            let sy=(args.get_cloned(4) ?? integer(0)).floatval()?
+            let border=(args.get_cloned(5) ?? integer(4)).index()?
+            if border!=1 && border!=2 && border!=4 { fail error("ValueError","unsupported border mode") }
+            let xw=gaussian_weights(dims[0].index()?,sx,src.depth,box)?
+            let yw=gaussian_weights(dims[1].index()?,if sy<=0.0 { sx } else { sy },src.depth,box)?
+            let temp=src.filter_pass(xw,true,border)
+            dst=temp.filter_pass(yw,false,border)
+        },
+        "cv2.Sobel" => { dst=src.derivative(b.index()?,args[2].index()?,args[3].index()?)? },
+        "cv2.Laplacian" => { dst=src.derivative(b.index()?,-1,-1)? },
+        "cv2.threshold" => {
+            let threshold=b.floatval()?
+            let high=args[2].floatval()?
+            let kind=args[3].index()?
+            if kind!=0 && kind!=1 { fail error("ValueError","expected binary threshold") }
+            for value in src.pixels { dst.pixels.push(if (value>threshold)==(kind==0) { high } else { 0.0 }) }
+            let image=m.to_array(dst)?
+            return m.make("tuple",[real(if src.depth==0 { threshold.floor() } else { threshold }),image])
+        },
+        "cv2.flip" => {
+            let mode=b.index()?
+            for y in 0..src.h {
+                let sy=if mode<=0 { src.h-y-1 } else { y }
+                for x in 0..src.w {
+                    let sx=if mode!=0 { src.w-x-1 } else { x }
+                    for k in 0..src.c { dst.pixels.push(src.pixels[(sy*src.w+sx)*src.c+k]) }
+                }
+            }
+        },
+        "cv2.erode" | "cv2.dilate" | "cv2.morphologyEx" => {
+            let op=if name=="cv2.erode" { 0i64 } else if name=="cv2.dilate" { 1i64 } else { b.index()? }
+            let mask=if name=="cv2.morphologyEx" { args[2].clone() } else { b.clone() }
+            let kernel=if mask.k=="NoneType" { Image { h:3,w:3,c:1,depth:0,pixels:[1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0] } } else { m.image(mask)? }
+            dst=src.morph(op,kernel)?
+        },
+        "cv2.addWeighted" => { dst=src.combine(m.image(args[2])?,name,b.floatval()?,args[3].floatval()?,args[4].floatval()?)? },
+        _ => { dst=src.combine(m.image(b)?,name,0.0,0.0,0.0)? },
+    }
+    m.to_array(dst)?
+}

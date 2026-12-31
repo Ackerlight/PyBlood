@@ -1,0 +1,130 @@
+// Standard-width little/big endian layouts, native alignment on LP64.
+priv struct Field { code: str, offset: u64, width: u64 }
+priv fn Machine.structure(mut m: Machine,name: str,args: Vec<V>) -> V fails { Fault } {
+    let fmt = args[0].text()?
+    let big = fmt.starts_with(">") || fmt.starts_with("!")
+    let native = !big && !fmt.starts_with("<") && !fmt.starts_with("=")
+    let fields: Vec<Field> = []
+    let n: u64 = 0
+    let count: u64 = 0
+    let digits = false
+    let start = true
+    for ch in fmt.chars() {
+        let s = ""
+        std.text.push_char(mut s,ch)
+        if start && "@<>=!".contains(s) { start=false; continue }
+        start=false
+        if " \t\n".contains(s) { continue }
+        if "0123456789".contains(s) {
+            count = count*10 + (std.num.parse_u64(s) ?? 0)
+            if count > 1000000 { fail error("ValueError","repeat limit") }
+            digits = true
+            continue
+        }
+        if !digits { count = 1 }
+        digits = false
+        let width: u64 = match s {
+            "x" | "b" | "B" | "c" | "?" | "s" => 1,
+            "h" | "H" => 2,
+            "i" | "I" | "f" => 4,
+            "l" | "L" => if native { 8 } else { 4 },
+            "q" | "Q" | "d" => 8,
+            _ => { fail error("ValueError","unsupported struct field $s") },
+        }
+        if native { n += (width - n%width)%width }
+        let extra = if s=="s" { 1u64 } else if s=="x" { 0u64 } else { count }
+        if fields.len()+extra>1000000 || n+count*width>8388608 {
+            fail error("ValueError","structure exceeds layout limit")
+        }
+        if s=="s" { fields.push(Field { code:s.clone(),offset:n,width:count }); n+=count }
+        else if s=="x" { n+=count }
+        else {
+            for _ in 0..count {
+                fields.push(Field { code:s.clone(),offset:n,width })
+                n+=width
+            }
+        }
+        count=0
+    }
+    if digits { fail error("ValueError","incomplete format") }
+    if name=="struct.calcsize" { return integer(n.to_i64()) }
+    let pack = name=="struct.pack"
+    let many = name=="struct.iter_unpack"
+    let data: Vec<V> = []
+    let base: u64 = 0
+    if pack {
+        if args.len()!=fields.len()+1 { fail error("ValueError","wrong field count") }
+        for _ in 0..n { data.push(integer(0)) }
+    } else {
+        if args[1].k!="bytes" { fail error("TypeError","expected bytes") }
+        data=m.iterate(args[1])?
+        if args.len()==3 {
+            let off=args[2].index()?
+            if off<0 { off+=data.len().to_i64() }
+            if off<0 { fail error("ValueError","negative offset") }
+            base=off.to_u64()
+        }
+        if (many && (n==0 || data.len()%n!=0)) || (!many && (base>data.len() || data.len()-base<n || (name=="struct.unpack" && data.len()!=n))) {
+            fail error("ValueError","invalid buffer size")
+        }
+    }
+    let rows: Vec<V> = []
+    let records = if many { data.len()/n } else { 1u64 }
+    for row in 0..records {
+        let vals: Vec<V> = []
+        for j in 0..fields.len() {
+            let field = fields[j]
+            let k = field.code
+            let w = field.width
+            let at = base+row*n+field.offset
+            let v = if pack { args[j+1].clone() } else { V {} }
+            if k=="s" || k=="c" {
+                if pack {
+                    if v.k!="bytes" || (k=="c" && m.length(v)?!=1) { fail error("TypeError","expected bytes field") }
+                    let bytes=m.iterate(v)?
+                    for i in 0..w { if i<bytes.len() { data[at+i]=bytes[i].clone() } }
+                } else {
+                    let bytes: Vec<V> = []
+                    for i in 0..w { bytes.push(data[at+i].clone()) }
+                    vals.push(m.make("bytes",bytes))
+                }
+                continue
+            }
+            let signed = "bhilq".contains(k)
+            let bits: u64 = 0
+            if pack {
+                if k=="f" { bits=v.floatval()?.to_f32().to_bits().to_u64() }
+                else if k=="d" { bits=v.floatval()?.to_bits() }
+                else if k=="?" { bits=if m.truth(v) { 1 } else { 0 } }
+                else {
+                    let x=v.index()?
+                    if !signed && x<0 { fail error("ValueError","negative unsigned field") }
+                    if w<8 {
+                        let limit=1i64 << (w.to_i64()*8-if signed { 1 } else { 0 })
+                        if x>=limit || x < -limit { fail error("ValueError","integer out of range") }
+                    }
+                    bits=if x<0 { std.u64.MAX-(-(x+1)).to_u64() } else { x.to_u64() }
+                }
+            }
+            for i in 0..w {
+                let pos=at+if big { w-1-i } else { i }
+                if pack { data[pos]=integer(((bits>>(8*i))&255).to_i64()) }
+                else { bits=bits | (data[pos].i.to_u64()<<(8*i)) }
+            }
+            if !pack {
+                if k=="f" { vals.push(real(std.f32.from_bits(bits.to_u32()).to_f64())) }
+                else if k=="d" { vals.push(real(std.f64.from_bits(bits))) }
+                else if k=="?" { vals.push(flag(bits!=0)) }
+                else if signed && bits>>(8*w-1)!=0 {
+                    let mask=std.u64.MAX>>(64-8*w)
+                    vals.push(integer(-1-(mask-bits).to_i64()))
+                } else if bits>std.i64.MAX.to_u64() { fail error("ValueError","integer outside signed 64-bit range") }
+                else { vals.push(integer(bits.to_i64())) }
+            }
+        }
+        if !pack { rows.push(m.make("tuple",vals)) }
+    }
+    if pack { return m.make("bytes",data) }
+    if many { return m.make("list",rows) }
+    rows[0].clone()
+}

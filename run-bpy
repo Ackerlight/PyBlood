@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$#" -eq 0 ]; then echo 'usage: ./run-bpy NATIVE_BINARY [args...]' >&2; exit 2; fi
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+host=${BLENDER:-"/Applications/Blender.app/Contents/MacOS/Blender"}
+exec "$host" --background --factory-startup --disable-autoexec --python-exit-code 1 --python "$root/migration/blender_host.py" -- "$@"

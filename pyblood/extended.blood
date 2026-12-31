@@ -1,0 +1,840 @@
+namespace pyblood
+
+// Native specialization for structured scripts. Reference values are indices
+// into typed pools, so aliases and mutations survive calls without copying.
+priv struct Tokens { words: Vec<str>, line: u64, pos: u64 = 0 }
+priv fn Tokens.peek(t: Tokens) -> str { t.words.get_cloned(t.pos) ?? "" }
+priv fn Tokens.take(mut t: Tokens) -> str fails { Problem } {
+    if t.pos >= t.words.len() { fail Problem { line: t.line, message: "unexpected end of statement" } }
+    t.pos += 1
+    t.words[t.pos - 1].clone()
+}
+priv fn Tokens.name(mut t: Tokens) -> str fails { Problem } {
+    let s = t.take()?
+    if !valid_name(s) { fail Problem { line: t.line, message: "expected identifier" } }
+    s
+}
+priv fn Tokens.eat(mut t: Tokens, word: str) -> bool {
+    if t.peek() != word { return false }
+    t.pos += 1
+    true
+}
+priv fn Tokens.need(mut t: Tokens, word: str) fails { Problem } {
+    if !t.eat(word) { fail Problem { line: t.line, message: "expected '$word', found '${t.peek()}'" } }
+}
+priv fn Tokens.done(t: Tokens) fails { Problem } {
+    if !t.peek().is_empty() { fail Problem { line: t.line, message: "unsupported syntax at '${t.peek()}'" } }
+}
+priv struct Routine { space: str, params: Vec<str>, body: Vec<Row>, hint: str }
+priv struct Scope {
+    space: str
+    vars: Map<str, str> = Map.new()
+    code: str = ""
+    pad: str = "    "
+    ret: str = ""
+    in_fn: bool = false
+}
+priv fn Scope.emit(mut f: Scope, s: str) { f.code.push("${f.pad}$s\n") }
+priv struct Builder {
+    defs: Map<str, Routine> = Map.new()
+    aliases: Map<str, str> = Map.new()
+    constants: Map<str, Expr> = Map.new()
+    classes: Map<str, str> = Map.new()
+    fields: Map<str, str> = Map.new()
+    pools: Map<str, str> = Map.new()
+    versions: Map<str, Expr> = Map.new()
+    loaded: std.Set<str> = std.Set.new()
+    bodies: str = ""
+    serial: u64 = 0
+    depth: u64 = 0
+    host: bool
+    base: str
+    tag: str
+}
+priv fn Builder.fresh(mut g: Builder) -> str { g.serial += 1; "t${g.serial}" }
+priv fn value(kind: str, code: str) -> Expr { Expr { kind: kind.clone(), code: code.clone() } }
+priv fn native_type(k: str) -> str {
+    if k.starts_with("C") || k.starts_with("L") || k.starts_with("D") { return "u64" }
+    k.clone()
+}
+priv fn initial(k: str) -> str {
+    match k { "str" => "\"\"", "bool" => "false", "f64" => "0.0", "()" => "()", _ => "0" }
+}
+priv fn rows_of(src: str) -> Vec<Row> fails { Problem } {
+    let rows: Vec<Row> = []
+    let line: u64 = 0
+    let doc = ""
+    let open: i64 = 0
+    let current = Row { line: 0, indent: 0, words: [] }
+    for s in src.replace("\r\n", "\n").lines() {
+        line += 1
+        let trim = s.trim()
+        if !doc.is_empty() {
+            if trim.ends_with(doc) { doc = "" }
+            continue
+        }
+        if trim.is_empty() || trim.starts_with("#") { continue }
+        let indent: u64 = 0
+        while indent < s.len() && s.byte(indent) == 32 { indent += 1 }
+        if trim.starts_with("\"\"\"") || trim.starts_with("'''") {
+            let delim = trim[0..3].clone()
+            if !trim.ends_with(delim) || trim.len() < 6 { doc = delim }
+            rows.push(Row { line, indent, words: ["pass"] })
+            continue
+        }
+        if open == 0 { current = Row { line, indent, words: [] } }
+        for w in extended_words(s, line)? {
+            if w == "(" || w == "[" || w == "{" { open += 1 }
+            if w == ")" || w == "]" || w == "}" { open -= 1 }
+            if open < 0 { fail Problem { line, message: "unmatched delimiter" } }
+            if w == ";" && open == 0 {
+                if !current.words.is_empty() { rows.push(current.clone()) }
+                current.words.clear()
+                continue
+            }
+            if open == 0 && !current.words.is_empty() && current.words[0] == "def" && current.words[current.words.len()-1] == ":" {
+                rows.push(current.clone())
+                current.words.clear()
+                current.indent += 4
+            }
+            current.words.push(w.clone())
+        }
+        if open == 0 && !current.words.is_empty() { rows.push(current.clone()) }
+    }
+    if open != 0 || !doc.is_empty() { fail Problem { line, message: "unterminated statement" } }
+    rows
+}
+priv fn boundary(rows: Vec<Row>, at: u64) -> u64 {
+    let i = at + 1
+    while i < rows.len() && rows[i].indent > rows[at].indent { i += 1 }
+    i
+}
+priv fn Builder.define(mut g: Builder, rows: Vec<Row>, at: u64, space: str, owner: str) fails { Problem } {
+    let line = rows[at].line
+    let t = Tokens { words: rows[at].words.clone(), line, pos: 1 }
+    let name = t.name()?
+    let end = boundary(rows, at)
+    if end == at + 1 { fail Problem { line, message: "missing definition body" } }
+    if rows[at].words[0] == "class" {
+        t.need(":")?
+        t.done()?
+        let id = "C${g.fresh()}"
+        g.classes.insert("$space$name", id.clone())
+        let i = at + 1
+        while i < end {
+            if rows[i].words[0] == "def" { g.define(rows, i, space, "$id.")? }
+            else if rows[i].words[0] != "pass" { fail Problem { line: rows[i].line, message: "only methods in class body supported" } }
+            i = boundary(rows, i)
+        }
+        return
+    }
+    t.need("(")?
+    let params: Vec<str> = []
+    while !t.eat(")") {
+        params.push(t.name()?)
+        if t.eat(":") { let _ = t.name()? }
+        if !t.eat(",") { t.need(")")?; break }
+    }
+    let hint = if t.eat("->") {
+        match t.name()? { "int" => "i64", "float" => "f64", "str" => "str", "bool" => "bool", "None" => "()", _ => "" }
+    } else { "" }
+    t.need(":")?
+    t.done()?
+    let key = if owner.is_empty() { "$space$name" } else { "$owner$name" }
+    g.defs.insert(key, Routine { space: space.clone(), params, body: rows.slice(at + 1, end), hint })
+}
+
+priv fn Builder.load(mut g: Builder, src: str, space: str, depth: u64) -> Vec<Row> needs { std.sys.Fs } fails { Problem } {
+    let rows = rows_of(src)?
+    let main: Vec<Row> = []
+    let i: u64 = 0
+    while i < rows.len() {
+        let r = rows[i]
+        let line = r.line
+        if r.indent != 0 { fail Problem { line, message: "unexpected indentation" } }
+        let end = boundary(rows, i)
+        let head = r.words[0]
+        if head == "def" || head == "class" { g.define(rows, i, space, "")? }
+        else if head == "import" || head == "from" {
+            let t = Tokens { words: r.words.clone(), pos: 1, line }
+            let module = t.name()?
+            if module != "math" && !g.loaded.contains(module) {
+                if depth > 16 { fail Problem { line, message: "import depth exceeded" } }
+                let file = "${g.base}$module.py"
+                let data = std.sys.Fs.read_text(file) catch {
+                    _ => { fail Problem { line, message: "unsupported or missing module '$module'" } },
+                }
+                let _ = g.loaded.insert(module.clone())
+                let _ = g.load(data, "$module.", depth + 1)?
+            }
+            if head == "from" {
+                t.need("import")?
+                loop {
+                    let sym = t.name()?
+                    let alias = if t.eat("as") { t.name()? } else { sym.clone() }
+                    g.aliases.insert("$space$alias", "$module.$sym")
+                    if !t.eat(",") { break }
+                }
+            } else {
+                let sym = module.clone()
+                let alias = if t.eat("as") { t.name()? } else { sym.clone() }
+                g.aliases.insert("$space$alias", sym)
+            }
+            t.done()?
+        } else if !space.is_empty() && valid_name(head) && r.words.len() == 3 && r.words[1] == "=" {
+            let t = Tokens { words: r.words.clone(), pos: 2, line }
+            let local = Scope { space: space.clone() }
+            let v = g.atom(mut local, mut t)?
+            if !local.code.is_empty() || v.kind.starts_with("empty") { fail Problem { line, message: "expected scalar module constant" } }
+            g.constants.insert("$space$head", v)
+        } else if space.is_empty() {
+            for j in i..end { main.push(rows[j].clone()) }
+        } else if head != "pass" { fail Problem { line, message: "imported modules must contain definitions and imports only" } }
+        i = end
+    }
+    main
+}
+
+priv fn float_code(e: Expr, line: u64) -> str fails { Problem } {
+    if e.kind == "f64" { return e.code.clone() }
+    if e.kind == "i64" { return "(${e.code}).to_f64()" }
+    fail Problem { line, message: "expected number" }
+}
+priv fn truth_code(e: Expr, line: u64) -> str fails { Problem } {
+    match e.kind {
+        "i64" => "(${e.code} != 0)",
+        "f64" => "(${e.code} != 0.0)",
+        "str" => "!(${e.code}).is_empty()",
+        "bool" => e.code.clone(),
+        "()" => "false",
+        _ => {
+            if e.kind.starts_with("C") { return "true" }
+            if e.kind.starts_with("L") || e.kind.starts_with("D") { return "(rt.p${e.kind}[${e.code}].len() != 0)" }
+            fail Problem { line, message: "invalid condition" }
+        },
+    }
+}
+priv fn priority(op: str) -> u64 {
+    match op {
+        "or" => 1, "and" => 2,
+        "==" | "!=" | ">" | "<" | ">=" | "<=" => 3,
+        "+" | "-" => 4,
+        "*" | "/" | "//" | "%" => 5,
+        "**" => 7,
+        _ => 0,
+    }
+}
+priv fn Builder.temp(mut g: Builder, mut f: Scope, k: str, code: str) -> Expr {
+    let n = g.fresh()
+    let ty = native_type(k)
+    let suffix = if k == "str" { ".clone()" } else { "" }
+    f.emit("let $n: $ty = ($code)$suffix")
+    value(k, n)
+}
+priv fn Builder.combine_expr(mut g: Builder, mut f: Scope, a: Expr, op: str, b: Expr, line: u64) -> Expr fails { Problem } {
+    let x = a.code.clone()
+    let y = b.code.clone()
+    let k = a.kind.clone()
+    if op == "+" && k == "str" && b.kind == "str" {
+        let v = g.temp(mut f, "str", x)
+        f.emit("${v.code}.push($y)")
+        return v
+    }
+    if op == "**" && a.kind == "i64" && b.kind == "i64" && y.ends_with("i64") {
+        return value("i64", "${g.tag}_power($x, $y)")
+    }
+    if a.kind == "f64" || b.kind == "f64" || op == "/" || op == "**" {
+        x = float_code(a, line)?
+        y = float_code(b, line)?
+        k = "f64"
+    } else if a.kind != b.kind || (k != "i64" && op != "==" && op != "!=") {
+        fail Problem { line, message: "unsupported ${a.kind} $op ${b.kind}" }
+    }
+    if priority(op) == 3 { return value("bool", "($x $op $y)") }
+    if op == "**" { return value(k, "std.f64.pow($x, $y)") }
+    if op == "//" || op == "%" {
+        if k == "f64" {
+            if op == "//" { return value(k, "std.f64.floor($x / $y)") }
+            return value(k, "($x - std.f64.floor($x / $y) * $y)")
+        }
+        let m = "${g.tag}_mod($x, $y)"
+        if op == "%" { return value(k, m) }
+        return value(k, "${g.tag}_floor($x, $y)")
+    }
+    value(k, "($x $op $y)")
+}
+
+priv fn Builder.pool(mut g: Builder, mut f: Scope, k: str, line: u64) -> Expr fails { Problem } {
+    let init = ""
+    if k.starts_with("L") {
+        let ty = native_type(k[1..k.len()].clone())
+        g.pools.insert(k.clone(), "Vec<$ty>")
+        init = "[]"
+    } else if k.starts_with("D") {
+        let key = if k.starts_with("Ds") { "str" } else { "i64" }
+        let ty = native_type(k[2..k.len()].clone())
+        g.pools.insert(k.clone(), "Map<$key, $ty>")
+        init = "Map.new()"
+    } else if k.starts_with("C") {
+        g.pools.insert(k.clone(), "${g.tag}$k")
+        init = "${g.tag}$k {}"
+    } else { fail Problem { line, message: "unknown pool" } }
+    let n = g.fresh()
+    f.emit("let $n = rt.p$k.len()")
+    f.emit("rt.p$k.push($init)")
+    value(k, n)
+}
+priv fn dict_kind(key: str, item: str, line: u64) -> str fails { Problem } {
+    if key == "str" { return "Ds$item" }
+    if key == "i64" { return "Di$item" }
+    fail Problem { line, message: "expected string or integer dictionary key" }
+}
+priv fn clone_arg(v: Expr) -> str {
+    if v.kind == "str" { "(${v.code}).clone()" } else { v.code.clone() }
+}
+priv fn Builder.collection(mut g: Builder, mut f: Scope, mut t: Tokens, dict: bool) -> Expr fails { Problem } {
+    let close = if dict { "}" } else { "]" }
+    if t.eat(close) { return value(if dict { "empty_map" } else { "empty_list" }, "") }
+    let result = value("", "")
+    loop {
+        let a = g.expression(mut f, mut t, 1)?
+        let b = a.clone()
+        if dict {
+            t.need(":")?
+            b = g.expression(mut f, mut t, 1)?
+        }
+        let k = if dict { dict_kind(a.kind, b.kind, t.line)? } else { "L${b.kind}" }
+        if b.kind.starts_with("empty") || b.kind == "()" { fail Problem { line: t.line, message: "untyped collection element" } }
+        if result.kind.is_empty() { result = g.pool(mut f, k, t.line)? }
+        if k != result.kind { fail Problem { line: t.line, message: "collection elements need one consistent type" } }
+        let slot = "rt.p$k[${result.code}]"
+        if dict { f.emit("$slot.insert(${clone_arg(a)}, ${clone_arg(b)})") }
+        else { f.emit("$slot.push(${clone_arg(b)})") }
+        if !t.eat(",") { t.need(close)?; break }
+        if t.eat(close) { break }
+    }
+    result
+}
+priv fn Builder.read_index(mut g: Builder, mut f: Scope, a: Expr, i: Expr, line: u64) -> Expr fails { Problem } {
+    let slot = "rt.p${a.kind}[${a.code}]"
+    if a.kind.starts_with("L") && i.kind == "i64" {
+        let index = "${g.tag}_index($slot.len(), ${i.code})"
+        return g.temp(mut f, a.kind[1..a.kind.len()].clone(), "$slot[$index]")
+    }
+    if a.kind.starts_with("D") && ((a.kind.starts_with("Ds") && i.kind == "str") || (a.kind.starts_with("Di") && i.kind == "i64")) {
+        let k = a.kind[2..a.kind.len()].clone()
+        let n = g.fresh()
+        f.emit("assert $slot.contains(${i.code})")
+        f.emit("let $n = $slot.get(${i.code}) ?? ${initial(k)}")
+        return value(k, n)
+    }
+    fail Problem { line, message: "invalid subscript" }
+}
+
+priv fn Builder.invoke(mut g: Builder, mut f: Scope, key: str, args: Vec<Expr>, line: u64) -> Expr fails { Problem } {
+    let .Some(r) = g.defs.lookup(key) else { fail Problem { line, message: "unknown function '$key'" } }
+    if r.params.len() != args.len() { fail Problem { line, message: "argument count mismatch for $key" } }
+    let sig = key.clone()
+    let actual = "mut rt"
+    let formal = "mut rt: ${g.tag}State"
+    if g.host { actual.push(", mut host"); formal.push(", mut host: Host") }
+    let local = Scope { space: r.space.clone(), in_fn: true, ret: r.hint.clone() }
+    for i in 0..args.len() {
+        let a = args[i]
+        let param = r.params[i]
+        sig.push(":${a.kind}")
+        if a.kind.starts_with("empty") { fail Problem { line, message: "cannot infer type of empty argument" } }
+        actual.push(", ${a.code}")
+        formal.push(", arg_$param: ${native_type(a.kind)}")
+        local.vars.insert(param.clone(), a.kind.clone())
+        let suffix = if a.kind == "str" { ".clone()" } else { "" }
+        local.emit("let v_$param = arg_$param$suffix")
+    }
+    if !g.versions.contains(sig) {
+        let label = "${g.tag}_${g.fresh()}"
+        g.versions.insert(sig.clone(), value(r.hint, label))
+        g.block(mut local, r.body, 0, r.body.len())?
+        let ret = if local.ret.is_empty() { "()" } else { local.ret.clone() }
+        g.versions.insert(sig.clone(), value(ret, label))
+        g.bodies.push("priv fn $label($formal) -> ${native_type(ret)} {\n${local.code}}\n\n")
+    }
+    let version = g.versions.get(sig) ?? value("", "")
+    if version.kind.is_empty() { fail Problem { line, message: "recursive function needs return annotation" } }
+    let call = "${version.code}($actual)"
+    if version.kind == "()" { f.emit(call); return value("()", "()") }
+    g.temp(mut f, version.kind, call)
+}
+
+priv fn Builder.call_expr(mut g: Builder, mut f: Scope, name: str, args: Vec<Expr>, line: u64) -> Expr fails { Problem } {
+    if g.defs.contains(name) { return g.invoke(mut f, name, args, line)? }
+    if g.classes.lookup(name) is .Some(id) {
+        let obj = g.pool(mut f, id, line)?
+        if g.defs.contains("$id.__init__") {
+            let items: Vec<Expr> = [obj.clone()]
+            for a in args { items.push(a.clone()) }
+            let _ = g.invoke(mut f, "$id.__init__", items, line)?
+        } else if !args.is_empty() { fail Problem { line, message: "class has no initializer" } }
+        return obj
+    }
+    if name == "print" && !g.host {
+        for i in 0..args.len() {
+            if i > 0 { f.emit("rt.output.push(\" \")") }
+            let v = args[i]
+            g.display(mut f, v, false, line)?
+        }
+        f.emit("rt.output.push(\"\\n\")")
+        return value("()", "()")
+    }
+    if args.len() == 1 {
+        let a = args[0]
+        let x = a.code
+        if name == "float" { return value("f64", float_code(a, line)?) }
+        if name == "int" && (a.kind == "i64" || a.kind == "f64") {
+            if a.kind == "i64" { return a.clone() }
+            return value("i64", "($x).to_i64()")
+        }
+        if name == "abs" && (a.kind == "f64" || a.kind == "i64") { return value(a.kind, "($x).abs()") }
+        if name == "str" && (a.kind == "f64" || a.kind == "i64") { return value("str", "std.text.show($x)") }
+        if name == "len" {
+            if a.kind.starts_with("L") || a.kind.starts_with("D") { return value("i64", "rt.p${a.kind}[$x].len().to_i64()") }
+            if a.kind == "str" { return value("i64", "${g.tag}_length($x)") }
+        }
+        if name == "sum" && (a.kind == "Li64" || a.kind == "Lf64") {
+            let k = a.kind[1..a.kind.len()].clone()
+            let sum = g.temp(mut f, k, initial(k))
+            f.emit("for item in rt.p${a.kind}[$x] { ${sum.code} += item }")
+            return sum
+        }
+        if name.starts_with("math.") {
+            let op = name[5..name.len()].clone()
+            let y = float_code(a, line)?
+            if " sqrt sin cos tan asin acos atan exp log log2 log10 fabs floor ceil ".contains(" $op ") {
+                let func = match op { "log" => "ln", "fabs" => "abs", _ => op.clone() }
+                if op == "floor" || op == "ceil" { return value("i64", "std.f64.$func($y).to_i64()") }
+                return value("f64", "std.f64.$func($y)")
+            }
+        }
+    }
+    if args.len() == 2 {
+        let a = args[0]
+        let b = args[1]
+        if name == "min" || name == "max" {
+            if a.kind == "i64" && b.kind == "i64" { return value("i64", "std.num.$name(${a.code}, ${b.code})") }
+            let x = float_code(a, line)?
+            let y = float_code(b, line)?
+            return value("f64", "std.f64.$name($x, $y)")
+        }
+        if name == "math.hypot" || name == "math.pow" || name == "math.atan2" {
+            let x = float_code(a, line)?
+            let y = float_code(b, line)?
+            let op = name[5..name.len()].clone()
+            return value("f64", "std.f64.$op($x, $y)")
+        }
+    }
+    if g.host && !name.starts_with("math.") {
+        let params: Vec<str> = []
+        for a in args {
+            if native_type(a.kind) == "u64" { fail Problem { line, message: "host parameters must be scalar" } }
+            params.push(a.code.clone())
+        }
+        let method = name.replace("_", "__").replace(".", "_d_")
+        f.emit("host.py_$method(${std.text.join(params, ", ")})")
+        return value("()", "()")
+    }
+    fail Problem { line, message: "unsupported call '$name' or argument types" }
+}
+priv fn Builder.arguments(mut g: Builder, mut f: Scope, mut t: Tokens) -> Vec<Expr> fails { Problem } {
+    let args: Vec<Expr> = []
+    while !t.eat(")") {
+        let v = g.expression(mut f, mut t, 1)?
+        if v.kind.starts_with("empty") { fail Problem { line: t.line, message: "untyped empty argument" } }
+        args.push(g.temp(mut f, v.kind, v.code))
+        if !t.eat(",") { t.need(")")?; break }
+    }
+    args
+}
+priv fn Builder.member(mut g: Builder, mut f: Scope, obj: Expr, field: str, args: Vec<Expr>, line: u64) -> Expr fails { Problem } {
+    let k = obj.kind
+    let pool = "rt.p$k[${obj.code}]"
+    if k.starts_with("C") {
+        let actual: Vec<Expr> = [obj.clone()]
+        for a in args { actual.push(a.clone()) }
+        return g.invoke(mut f, "$k.$field", actual, line)?
+    }
+    if k.starts_with("L") && field == "append" && args.len() == 1 && k == "L${args[0].kind}" {
+        f.emit("$pool.push(${clone_arg(args[0])})")
+        return value("()", "()")
+    }
+    if k.starts_with("D") && field == "get" && args.len() == 2 && k == dict_kind(args[0].kind, args[1].kind, line)? {
+        return g.temp(mut f, args[1].kind, "$pool.get(${args[0].code}) ?? ${clone_arg(args[1])}")
+    }
+    fail Problem { line, message: "unsupported method '$field' for $k" }
+}
+
+priv fn Builder.atom(mut g: Builder, mut f: Scope, mut t: Tokens) -> Expr fails { Problem } {
+    let line = t.line
+    let word = t.take()?
+    if word == "(" {
+        let v = g.expression(mut f, mut t, 1)?
+        t.need(")")?
+        return v
+    }
+    if word == "[" || word == "{" { return g.collection(mut f, mut t, word == "{")? }
+    if word == "True" || word == "False" { return value("bool", if word == "True" { "true" } else { "false" }) }
+    if word == "None" { return value("()", "()") }
+    if word == "-" || word == "not" {
+        let a = g.expression(mut f, mut t, if word == "-" { 6 } else { 3 })?
+        if word == "not" { let cond = truth_code(a, line)?; return value("bool", "!($cond)") }
+        if a.kind != "i64" && a.kind != "f64" { fail Problem { line, message: "expected number" } }
+        return value(a.kind, "(-(${a.code}))")
+    }
+    if word.starts_with("\"") {
+        let s = quoted(word[1..word.len()].clone(), line)?
+        return value("str", s)
+    }
+    if !valid_name(word) {
+        if word.contains(".") || word.contains("e") || word.contains("E") {
+            let n = std.num.parse_f64(word) ?? std.f64.NAN
+            if !n.is_finite() { fail Problem { line, message: "invalid float '$word'" } }
+            return value("f64", "${n}f64")
+        }
+        let n = std.num.parse_i64(word) ?? -1
+        if n < 0 { fail Problem { line, message: "invalid expression at '$word'" } }
+        return value("i64", "${n}i64")
+    }
+    if f.vars.lookup(word) is .Some(kind) {
+        if kind == "empty_list" && t.eat(".") {
+            t.need("append")?
+            t.need("(")?
+            let item = g.expression(mut f, mut t, 1)?
+            t.need(")")?
+            let list = g.materialize(mut f, word, "L${item.kind}", line)?
+            f.vars.insert(word.clone(), list.kind.clone())
+            f.emit("rt.p${list.kind}[v_$word].push(${clone_arg(item)})")
+            return value("()", "()")
+        }
+        if kind.starts_with("empty") { fail Problem { line, message: "empty container needs first append or assignment" } }
+        return value(kind, "v_$word")
+    }
+    if word == "__name__" { return value("str", "\"__main__\"") }
+    let full = "${f.space}$word"
+    let path = g.aliases.get(full) ?? if g.defs.contains(full) || g.classes.contains(full) || g.constants.contains(full) { full.clone() } else { word.clone() }
+    while t.eat(".") { let part = t.name()?; path.push(".$part") }
+    if g.constants.lookup(path) is .Some(v) { return v }
+    if path == "math.pi" { return value("f64", "std.f64.PI") }
+    if path == "math.tau" { return value("f64", "std.f64.TAU") }
+    if path == "math.e" { return value("f64", "std.f64.E") }
+    if !t.eat("(") { fail Problem { line, message: "unknown variable '$word'" } }
+    let args = g.arguments(mut f, mut t)?
+    g.call_expr(mut f, path, args, line)?
+}
+priv fn Builder.expression(mut g: Builder, mut f: Scope, mut t: Tokens, min_rank: u64) -> Expr fails { Problem } {
+    let line = t.line
+    if g.depth >= 96 { fail Problem { line, message: "expression or specialization depth exceeded" } }
+    g.depth += 1
+    let a = g.atom(mut f, mut t)?
+    loop {
+        if t.eat("[") {
+            let i = g.expression(mut f, mut t, 1)?
+            t.need("]")?
+            a = g.read_index(mut f, a, i, line)?
+            continue
+        }
+        if t.eat(".") {
+            let field = t.name()?
+            if t.eat("(") {
+                let args = g.arguments(mut f, mut t)?
+                a = g.member(mut f, a, field, args, line)?
+            } else {
+                let .Some(k) = g.fields.lookup("${a.kind}.$field") else { fail Problem { line, message: "unknown field '$field'" } }
+                a = g.temp(mut f, k, "rt.p${a.kind}[${a.code}].m_$field")
+            }
+            continue
+        }
+        let op = t.peek()
+        let rank = priority(op)
+        if rank < min_rank { break }
+        t.pos += 1
+        if rank < 3 {
+            let left = truth_code(a, line)?
+            let v = g.temp(mut f, "bool", left)
+            let check = if op == "or" { "!${v.code}" } else { v.code.clone() }
+            f.emit("if $check {")
+            let b = g.expression(mut f, mut t, rank + 1)?
+            let right = truth_code(b, line)?
+            f.emit("    ${v.code} = $right")
+            f.emit("}")
+            a = v
+        } else {
+            let b = g.expression(mut f, mut t, if rank == 7 { rank } else { rank + 1 })?
+            a = g.combine_expr(mut f, a, op, b, line)?
+        }
+    }
+    g.depth -= 1
+    a
+}
+
+priv fn Builder.assign(mut g: Builder, mut f: Scope, mut t: Tokens) fails { Problem } {
+    let line = t.line
+    let key = t.name()?
+    let field = if t.eat(".") { t.name()? } else { "" }
+    let index = value("", "")
+    if t.eat("[") {
+        index = g.expression(mut f, mut t, 1)?
+        t.need("]")?
+    }
+    let op = t.take()?
+    if !" = += -= *= /= %= ".contains(" $op ") { fail Problem { line, message: "unsupported assignment" } }
+    let kind = f.vars.get(key) ?? ""
+    let rhs = g.expression(mut f, mut t, 1)?
+    let dest = "v_$key"
+    if rhs.kind.starts_with("empty") {
+        if op != "=" || !field.is_empty() || !index.kind.is_empty() || !kind.is_empty() {
+            fail Problem { line, message: "empty literal needs a new variable" }
+        }
+        f.vars.insert(key.clone(), rhs.kind.clone())
+        f.emit("let v_$key: u64 = 0")
+        return
+    }
+    if !field.is_empty() {
+        if !kind.starts_with("C") || !index.kind.is_empty() { fail Problem { line, message: "expected object field" } }
+        dest = "rt.p$kind[v_$key].m_$field"
+        let name = "$kind.$field"
+        let prev = g.fields.get(name) ?? ""
+        if prev.is_empty() && op == "=" { g.fields.insert(name.clone(), rhs.kind.clone()) }
+        kind = prev
+    }
+    if !index.kind.is_empty() {
+        if kind == "empty_map" && op == "=" {
+            kind = dict_kind(index.kind, rhs.kind, line)?
+            let _ = g.materialize(mut f, key, kind, line)?
+            f.vars.insert(key.clone(), kind.clone())
+        }
+        let obj = value(kind, dest)
+        if op != "=" {
+            let old = g.read_index(mut f, obj, index, line)?
+            rhs = g.combine_expr(mut f, old, op[0..1].clone(), rhs, line)?
+        }
+        let v = g.temp(mut f, rhs.kind, rhs.code)
+        if kind == "L${rhs.kind}" && index.kind == "i64" {
+            let at = g.fresh()
+            f.emit("let $at = ${g.tag}_index(rt.p$kind[v_$key].len(), ${index.code})")
+            f.emit("rt.p$kind[v_$key][$at] = ${clone_arg(v)}")
+        } else if kind == dict_kind(index.kind, rhs.kind, line)? {
+            f.emit("rt.p$kind[v_$key].insert(${clone_arg(index)}, ${clone_arg(v)})")
+        } else { fail Problem { line, message: "incompatible subscript assignment" } }
+        return
+    }
+    if op != "=" { rhs = g.combine_expr(mut f, value(kind, dest), op[0..1].clone(), rhs, line)? }
+    if !kind.is_empty() && kind != rhs.kind { fail Problem { line, message: "type change for '$key' from $kind to ${rhs.kind}" } }
+    if kind.is_empty() && field.is_empty() {
+        f.vars.insert(key.clone(), rhs.kind.clone())
+        f.emit("let $dest: ${native_type(rhs.kind)} = ${clone_arg(rhs)}")
+    } else { f.emit("$dest = ${clone_arg(rhs)}") }
+}
+
+priv fn Builder.for_loop(mut g: Builder, mut f: Scope, mut t: Tokens) fails { Problem } {
+    let name = t.name()?
+    t.need("in")?
+    let id = g.fresh()
+    if t.eat("range") {
+        t.need("(")?
+        let a = g.arguments(mut f, mut t)?
+        if a.is_empty() || a.len() > 3 { fail Problem { line: t.line, message: "invalid range" } }
+        for v in a { if v.kind != "i64" { fail Problem { line: t.line, message: "integer range expected" } } }
+        let lo = if a.len() == 1 { "0i64" } else { a[0].code.clone() }
+        let hi = if a.len() == 1 { a[0].code.clone() } else { a[1].code.clone() }
+        let step = if a.len() == 3 { a[2].code.clone() } else { "1i64" }
+        f.emit("let $id = $lo")
+        f.emit("assert $step != 0")
+        f.emit("while ($step > 0 && $id < $hi) || ($step < 0 && $id > $hi) {")
+        f.emit("    let v_$name = $id")
+        f.emit("    $id += $step")
+        f.vars.insert(name, "i64")
+    } else {
+        let a = g.expression(mut f, mut t, 1)?
+        if !a.kind.starts_with("L") && !a.kind.starts_with("D") { fail Problem { line: t.line, message: "expected list, dictionary or range" } }
+        let slot = "rt.p${a.kind}[${a.code}]"
+        let ty = if a.kind.starts_with("L") { a.kind[1..a.kind.len()].clone() } else if a.kind.starts_with("Ds") { "str" } else { "i64" }
+        let access = if a.kind.starts_with("L") { "$slot[$id]" } else { "$slot.keys_view()[$id]" }
+        f.emit("for $id in 0..$slot.len() {")
+        f.emit("    let v_$name = ($access).clone()")
+        f.vars.insert(name, ty)
+    }
+}
+priv fn Builder.block(mut g: Builder, mut f: Scope, rows: Vec<Row>, start: u64, end: u64) fails { Problem } {
+    if start == end { return }
+    let indent = rows[start].indent
+    let i = start
+    let can_else = false
+    while i < end {
+        let row = rows[i]
+        let line = row.line
+        let t = Tokens { words: row.words.clone(), line }
+        let head = t.peek()
+        let next = boundary(rows, i)
+        if row.indent != indent || (head == "else" && !can_else) { fail Problem { line, message: "unexpected block" } }
+        can_else = head == "if"
+        if head == "if" || head == "while" || head == "for" || head == "else" {
+            if next == i + 1 || f.pad.len() >= 256 { fail Problem { line, message: "missing or too deep block" } }
+            t.pos = 1
+            let outer = f.vars.clone()
+            if head == "for" { g.for_loop(mut f, mut t)? }
+            else if head == "else" { f.emit("else {") }
+            else {
+                if head == "while" { f.emit("while true {") }
+                let v = g.expression(mut f, mut t, 1)?
+                let cond = truth_code(v, line)?
+                if head == "while" { f.emit("    if !($cond) { break }") }
+                else { f.emit("if $cond {") }
+            }
+            t.need(":")?
+            let pad = f.pad.clone()
+            f.pad.push("    ")
+            g.block(mut f, rows, i + 1, next)?
+            f.pad = pad
+            for key in outer.keys_view().to_vec() {
+                if (outer.get(key) ?? "").starts_with("empty") {
+                    let ty = f.vars.get(key) ?? ""
+                    outer.insert(key.clone(), ty)
+                }
+            }
+            f.vars = outer
+            f.emit("}")
+        } else if next != i + 1 { fail Problem { line, message: "unsupported block '$head'" } }
+        else if t.eat("pass") { }
+        else if t.eat("return") {
+            if !f.in_fn { fail Problem { line, message: "return outside function" } }
+            let v = if t.peek().is_empty() { value("()", "()") } else { g.expression(mut f, mut t, 1)? }
+            if !f.ret.is_empty() && f.ret != v.kind { fail Problem { line, message: "inconsistent return type" } }
+            if v.kind.starts_with("empty") { fail Problem { line, message: "cannot infer empty return type" } }
+            f.ret = v.kind.clone()
+            f.emit("return ${clone_arg(v)}")
+        } else if head == "break" || head == "continue" { f.emit(t.take()?) }
+        else if row.words.contains("=") || row.words.contains("+=") || row.words.contains("-=") || row.words.contains("*=") || row.words.contains("/=") || row.words.contains("%=") {
+            g.assign(mut f, mut t)?
+        } else {
+            let v = g.expression(mut f, mut t, 1)?
+            if v.kind != "()" { f.emit("let _ = ${v.code}") }
+        }
+        t.done()?
+        i = next
+    }
+}
+
+priv fn Builder.render(g: Builder, f: Scope, ns: str, params: str) -> str {
+    let tag = g.tag
+    let out = "// Generated by PyBlood from Python source.\nnamespace $ns\n\n"
+    out.push("priv fn ${tag}_power(x: i64, n: i64) -> i64 {\n    let a = x\n    let b = n\n    let r: i64 = 1\n    while b > 0 {\n        if b % 2 == 1 { r *= a }\n        b /= 2\n        if b > 0 { a *= a }\n    }\n    r\n}\n")
+    out.push("priv fn ${tag}_mod(a: i64, b: i64) -> i64 {\n    if b == -1 { return 0 }\n    let r = a % b\n    if r != 0 && (r < 0) != (b < 0) { r + b } else { r }\n}\n")
+    out.push("priv fn ${tag}_floor(a: i64, b: i64) -> i64 {\n    let q = a / b\n    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }\n}\n")
+    out.push("priv fn ${tag}_index(n: u64, i: i64) -> u64 {\n    if i < 0 { (n.to_i64() + i).to_u64() } else { i.to_u64() }\n}\n")
+    out.push("priv fn ${tag}_length(s: str) -> i64 {\n    let n: i64 = 0\n    for _c in s.chars() { n += 1 }\n    n\n}\n")
+    for k in g.pools.keys_view() {
+        if k.starts_with("C") {
+            out.push("priv struct $tag$k {\n    placeholder: bool = false\n")
+            for key in g.fields.keys_view() {
+                if key.starts_with("$k.") {
+                    let field = key.split(".")[1].clone()
+                    let ty = g.fields.get(key) ?? ""
+                    out.push("    m_$field: ${native_type(ty)} = ${initial(ty)}\n")
+                }
+            }
+            out.push("}\n")
+        }
+    }
+    out.push("priv struct ${tag}State {\n    output: str = \"\"\n")
+    for k in g.pools.keys_view() {
+        let ty = g.pools.get(k) ?? ""
+        out.push("    p$k: Vec<$ty> = []\n")
+    }
+    out.push("}\n\n")
+    out.push(g.bodies)
+    if g.host { out.push("pub fn $tag($params) {\n") }
+    else { out.push("pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {\n") }
+    out.push("    let rt = ${tag}State {}\n")
+    out.push(f.code)
+    if !g.host { out.push("    std.sys.Stdio.write_out(rt.output)?\n") }
+    out.push("}\n")
+    out
+}
+
+/// Translate a Python file, resolving definition-only modules beside the input.
+pub fn translate(source: str, path: str, target: str, inputs: Vec<str>) -> str needs { std.sys.Fs } fails { Problem } {
+    if (try compile(source)) is .Ok(simple) { return simple.transpile(target, inputs)? }
+    let host = !target.is_empty()
+    let ns = "translated"
+    let tag = "py_main"
+    if host {
+        let parts = target.split(".")
+        if parts.len() != 2 || !valid_name(parts[0]) || !valid_name(parts[1]) {
+            fail Problem { line: 0, message: "expected package.function" }
+        }
+        ns = parts[0].clone()
+        tag = "py_${parts[1]}"
+    }
+    let at = path.len()
+    while at > 0 && path.byte(at - 1) != 47 { at -= 1 }
+    let g = Builder { host, base: path[0..at].clone(), tag }
+    let rows = g.load(source, "", 0)?
+    let f = Scope { space: "" }
+    let params = "mut host: Host"
+    for name in inputs {
+        if !host || !valid_name(name) || f.vars.contains(name) { fail Problem { line: 0, message: "invalid module input" } }
+        f.vars.insert(name.clone(), "i64")
+        f.emit("let v_$name = arg_$name")
+        params.push(", arg_$name: i64")
+    }
+    g.block(mut f, rows, 0, rows.len())?
+    g.render(f, ns, params)
+}
+
+// Resolve an empty literal at its first typed write, allocating at the original
+// declaration site even when the first write appears inside a loop.
+priv fn Builder.materialize(mut g: Builder, mut f: Scope, key: str, kind: str, line: u64) -> Expr fails { Problem } {
+    let init = Scope { space: "", pad: "" }
+    let obj = g.pool(mut init, kind, line)?
+    let decl = "let v_$key: u64 = 0"
+    f.code = f.code.replace(decl, "${init.code}    let v_$key: u64 = ${obj.code}")
+    value(kind, "v_$key")
+}
+
+priv fn Builder.display(mut g: Builder, mut f: Scope, v: Expr, nested: bool, line: u64) fails { Problem } {
+    let k = v.kind
+    let x = v.code
+    if k.starts_with("L") || k.starts_with("D") {
+        let dict = k.starts_with("D")
+        let left = if dict { "{" } else { "[" }
+        let right = if dict { "}" } else { "]" }
+        let slot = "rt.p$k[$x]"
+        let id = g.fresh()
+        f.emit("rt.output.push(\"$left\")")
+        f.emit("for $id in 0..$slot.len() {")
+        f.emit("if $id != 0 { rt.output.push(\", \") }")
+        let item = if dict {
+            let kt = if k.starts_with("Ds") { "str" } else { "i64" }
+            let key = g.temp(mut f, kt, "$slot.keys_view()[$id]")
+            g.display(mut f, key, true, line)?
+            f.emit("rt.output.push(\": \")")
+            g.read_index(mut f, v, key, line)?
+        } else { g.temp(mut f, k[1..k.len()].clone(), "$slot[$id]") }
+        g.display(mut f, item, true, line)?
+        f.emit("}")
+        f.emit("rt.output.push(\"$right\")")
+        return
+    }
+    if nested && k == "str" {
+        f.emit("rt.output.push(\"'\")")
+        f.emit("rt.output.push($x.replace(\"\\\\\", \"\\\\\\\\\").replace(\"'\", \"\\\\'\").replace(\"\\n\", \"\\\\n\").replace(\"\\t\", \"\\\\t\"))")
+        f.emit("rt.output.push(\"'\")")
+        return
+    }
+    let text = match k {
+        "str" => x.clone(),
+        "i64" | "f64" => "std.text.show($x)",
+        "bool" => "if $x { \"True\" } else { \"False\" }",
+        "()" => "\"None\"",
+        _ => { fail Problem { line, message: "cannot print this object type" } },
+    }
+    f.emit("rt.output.push($text)")
+}

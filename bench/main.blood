@@ -1,0 +1,80 @@
+namespace bench
+
+priv extern service Cpu { fn ticks() -> u64 = "clock" }
+
+/// Minimal host binding. Apply only known commands with the expected argument types.
+priv fn dispatch(cmd: pyblood.Command) -> i64 fails { pyblood.Problem } {
+    if cmd.name == "game.hit" && cmd.args.len() == 2 {
+        if cmd.args[0] is .Text { s } && cmd.args[1] is .Number { n } {
+            if s == "boss" { return n * 2 }
+            if s == "minion" { return n }
+        }
+    }
+    if cmd.name == "print" && cmd.args.len() == 1 && cmd.args[0] is .Number { n } { return n }
+    fail pyblood.Problem { line: cmd.line, message: "invalid command" }
+}
+
+priv fn direct(level: i64, event: bool) -> i64 {
+    if event {
+        let damage = level * 3 + 2
+        return if damage >= 20 { damage * 2 } else { damage }
+    }
+    let score: i64 = 0
+    let tick: i64 = 0
+    while tick < 1000 {
+        score += (tick * 7) % 13
+        tick += 1
+    }
+    score
+}
+
+priv fn measure(source: str, event: bool, mode: str, count: u64) needs { Cpu, std.sys.Stdio } fails { pyblood.Problem, std.sys.IoError } {
+    let script = pyblood.compile(source)?
+    let manual = mode == "manual"
+    let native_code = mode == "generated" || manual
+    let baseline = mode == "direct"
+    let parse = mode == "parse"
+    for trial in 0..8 {
+        let total: i64 = 0
+        let start = Cpu.ticks()
+        for i in 0..count {
+            let level = (i % 10).to_i64()
+            if native_code {
+                let h = Host {}
+                if manual { by_hand(mut h, event, level) }
+                else if event { py_event(mut h, level) }
+                else { py_score(mut h) }
+                total += h.result
+                continue
+            }
+            if baseline {
+                total += direct(level, event)
+                continue
+            }
+            let vars: Map<str, pyblood.Value> = Map.new()
+            vars.insert("level", .Number { n: level })
+            let result = if parse {
+                pyblood.compile(source)?.run(vars, 100000)?
+            } else { script.run(vars, 100000)? }
+            for cmd in result.commands { total += dispatch(cmd)? }
+        }
+        let elapsed = (Cpu.ticks() - start) * 1000
+        if trial > 0 { std.sys.Stdio.write_out("$event $mode $count $total $elapsed\n")? }
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, pyblood.Problem } {
+    provide { Cpu } {
+        let event = std.sys.Fs.read_text("examples/event.py")?
+        let score = std.sys.Fs.read_text("examples/score.py")?
+        measure(event, true, "cached", 20000)?
+        measure(event, true, "parse", 2000)?
+        measure(event, true, "direct", 8000000)?
+        measure(event, true, "generated", 8000000)?
+        measure(event, true, "manual", 8000000)?
+        measure(score, false, "cached", 50)?
+        measure(score, false, "direct", 12000)?
+        measure(score, false, "generated", 12000)?
+        measure(score, false, "manual", 12000)?
+    }
+}

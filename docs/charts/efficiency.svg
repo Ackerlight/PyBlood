@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" aria-labelledby="title desc" viewBox="0 0 900 448" width="900" height="448" font-family="Arial, Helvetica, sans-serif">
+<title id="title">Compiler efficiency</title>
+<desc id="desc">Median cpu time. Lower is better. Event dispatch Handwritten Blood 2.06 ns, Generated Blood 2.03 ns. Score calculation · 1,000 iterations Handwritten Blood 1.645 µs, Generated Blood 1.597 µs.</desc>
+<rect width="900" height="448" rx="17" fill="#101826"/>
+<rect x="30" y="26" width="5" height="30" rx="2" fill="#ff647e"/>
+<text x="48" y="51" text-anchor="start" font-size="30" font-weight="700" fill="#f5f7fb">Compiler efficiency</text>
+<text x="31" y="83" text-anchor="start" font-size="18" font-weight="400" fill="#bbc8db">Generated and handwritten code use the same host methods</text>
+<text x="868" y="46" text-anchor="end" font-size="18" font-weight="700" fill="#f5f7fb">Median cpu time</text>
+<text x="868" y="78" text-anchor="end" font-size="17" font-weight="400" fill="#bbc8db">Lower is better</text>
+<text x="31" y="126" text-anchor="start" font-size="19" font-weight="700" fill="#f5f7fb">Event dispatch</text>
+<path d="M244 142 V220" stroke="#8393ac"/>
+<text x="244" y="245" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">0</text>
+<path d="M365.25 142 V220" stroke="#364459"/>
+<path d="M486.5 142 V220" stroke="#364459"/>
+<text x="486.5" y="245" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">1.25</text>
+<path d="M607.75 142 V220" stroke="#364459"/>
+<path d="M729 142 V220" stroke="#364459"/>
+<text x="729" y="245" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">2.5 ns</text>
+<text x="31" y="166" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">Handwritten Blood</text>
+<rect x="244" y="150" width="399.640" height="20" fill="#61dec6"/>
+<text x="868" y="167" text-anchor="end" font-size="20" font-weight="700" fill="#61dec6">2.06 ns</text>
+<text x="31" y="208" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">Generated Blood</text>
+<rect x="244" y="192" width="393.820" height="20" fill="#ff647e"/>
+<text x="868" y="209" text-anchor="end" font-size="20" font-weight="700" fill="#ff647e">2.03 ns</text>
+<text x="31" y="289" text-anchor="start" font-size="19" font-weight="700" fill="#f5f7fb">Score calculation · 1,000 iterations</text>
+<path d="M244 305 V383" stroke="#8393ac"/>
+<text x="244" y="408" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">0</text>
+<path d="M365.25 305 V383" stroke="#364459"/>
+<path d="M486.5 305 V383" stroke="#364459"/>
+<text x="486.5" y="408" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">1</text>
+<path d="M607.75 305 V383" stroke="#364459"/>
+<path d="M729 305 V383" stroke="#364459"/>
+<text x="729" y="408" text-anchor="middle" font-size="16" font-weight="400" fill="#bbc8db">2 µs</text>
+<text x="31" y="329" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">Handwritten Blood</text>
+<rect x="244" y="313" width="398.913" height="20" fill="#61dec6"/>
+<text x="868" y="330" text-anchor="end" font-size="20" font-weight="700" fill="#61dec6">1.645 µs</text>
+<text x="31" y="371" text-anchor="start" font-size="19" font-weight="400" fill="#f5f7fb">Generated Blood</text>
+<rect x="244" y="355" width="387.272" height="20" fill="#ff647e"/>
+<text x="868" y="372" text-anchor="end" font-size="20" font-weight="700" fill="#ff647e">1.597 µs</text>
+</svg>
